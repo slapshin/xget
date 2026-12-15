@@ -228,8 +228,8 @@ func newShortReadServer(t *testing.T, content []byte, truncateBytes int) *httpte
 func TestSegmentedDownloadShortReadRecovers(t *testing.T) {
 	content := []byte(strings.Repeat("abcdefghij", 100)) // 1000 bytes.
 
-	// Server drops the last 10 bytes of every range response; the per-segment
-	// retry resumes from the bytes already written and completes the download.
+	// Server drops the last 10 bytes of every range response; the segment
+	// resume picks up from the bytes already written and completes the download.
 	server := newShortReadServer(t, content, 10)
 	defer server.Close()
 
@@ -248,7 +248,7 @@ func TestSegmentedDownloadShortReadRecovers(t *testing.T) {
 		reporter,
 		"testfile",
 	)
-	downloader.retryDelay = 10 * time.Millisecond
+	downloader.resumeDelay = 10 * time.Millisecond
 
 	err := downloader.Download(context.Background())
 	if err != nil {
@@ -318,15 +318,15 @@ func TestSegmentedDownloadExhaustsRetries(t *testing.T) {
 		reporter,
 		"testfile",
 	)
-	downloader.retryDelay = 10 * time.Millisecond
+	downloader.resumeDelay = 10 * time.Millisecond
 
 	err := downloader.Download(context.Background())
 	if err == nil {
 		t.Fatal("expected error when every range request fails, got nil")
 	}
 
-	if !strings.Contains(err.Error(), "all 3 attempts") {
-		t.Errorf("expected 'all 3 attempts' in error, got: %v", err)
+	if !strings.Contains(err.Error(), "after 2 resumes") {
+		t.Errorf("expected 'after 2 resumes' in error, got: %v", err)
 	}
 
 	// State file must still exist so the segments can be retried.
@@ -362,7 +362,7 @@ func TestSegmentedDownloadFailureUnblocksProgressWait(t *testing.T) {
 		reporter,
 		"testfile",
 	)
-	downloader.retryDelay = 10 * time.Millisecond
+	downloader.resumeDelay = 10 * time.Millisecond
 
 	err := downloader.Download(context.Background())
 	if err == nil {
@@ -450,7 +450,7 @@ func TestSegmentedDownloadConnectionAbortRecovers(t *testing.T) {
 		reporter,
 		"testfile",
 	)
-	downloader.retryDelay = 10 * time.Millisecond
+	downloader.resumeDelay = 10 * time.Millisecond
 
 	err := downloader.Download(context.Background())
 	if err != nil {
@@ -530,7 +530,7 @@ func TestSegmentedDownloadShortReadOneSegment(t *testing.T) {
 		reporter,
 		"testfile",
 	)
-	downloader.retryDelay = 10 * time.Millisecond
+	downloader.resumeDelay = 10 * time.Millisecond
 
 	err := downloader.Download(context.Background())
 	if err != nil {
@@ -839,7 +839,7 @@ func TestSegmentedDownloadFailurePersistsWritten(t *testing.T) {
 		reporter,
 		"testfile",
 	)
-	downloader.retryDelay = 10 * time.Millisecond
+	downloader.resumeDelay = 10 * time.Millisecond
 
 	err := downloader.Download(context.Background())
 	if err == nil {

@@ -9,14 +9,17 @@ import (
 	"sync"
 	"time"
 
+	"xget/src/backoff"
 	"xget/src/output"
 	"xget/src/storage"
 )
 
 const (
-	defaultSegmentAttempts   = 3
-	defaultSegmentRetryDelay = time.Second
-	stateSaveInterval        = time.Second
+	defaultMaxResumes  = 2
+	defaultResumeDelay = time.Second
+	// maxResumeDelay caps the exponential backoff between segment resumes.
+	maxResumeDelay    = 30 * time.Second
+	stateSaveInterval = time.Second
 )
 
 // Downloader performs segmented parallel downloads of a single file.
@@ -28,8 +31,8 @@ type Downloader struct {
 	reporter     output.Reporter
 	fileName     string
 	stateMu      sync.Mutex
-	attempts     int
-	retryDelay   time.Duration
+	maxResumes   int
+	resumeDelay  time.Duration
 	// lastStateSave throttles mid-transfer state saves; guarded by stateMu.
 	lastStateSave time.Time
 }
@@ -50,8 +53,8 @@ func NewDownloader(
 		segmentCount: segmentCount,
 		reporter:     reporter,
 		fileName:     fileName,
-		attempts:     defaultSegmentAttempts,
-		retryDelay:   defaultSegmentRetryDelay,
+		maxResumes:   defaultMaxResumes,
+		resumeDelay:  defaultResumeDelay,
 	}
 }
 
@@ -217,10 +220,10 @@ func (downloader *Downloader) downloadSegment(
 
 	var lastErr error
 
-	// Transient mid-stream failures (e.g. CDN connection resets) are retried
-	// here, resuming from the bytes already written instead of failing the
-	// whole file.
-	for attempt := 1; attempt <= downloader.attempts; attempt++ {
+	// Transient mid-stream failures (e.g. CDN connection resets) lead to a
+	// segment resume from the bytes already written instead of failing the
+	// whole attempt.
+	for resume := 0; ; resume++ {
 		n, err := downloader.transferSegment(ctx, seg, file, progress, tracker, written)
 		written += n
 
@@ -238,14 +241,19 @@ func (downloader *Downloader) downloadSegment(
 			return lastErr
 		}
 
-		if attempt < downloader.attempts {
-			downloader.reporter.Errorf("%s: segment %d attempt %d/%d: %v, retrying...",
-				downloader.fileName, seg.Index, attempt, downloader.attempts, err)
-			time.Sleep(downloader.retryDelay)
+		if resume == downloader.maxResumes {
+			return fmt.Errorf("segment %d after %d resumes: %w", seg.Index, resume, lastErr)
+		}
+
+		delay := backoff.Delay(downloader.resumeDelay, resume+1, maxResumeDelay)
+		downloader.reporter.Errorf("%s: segment %d: %v, resume %d/%d from byte %d in %s...",
+			downloader.fileName, seg.Index, err, resume+1, downloader.maxResumes, written, delay)
+
+		sleepErr := backoff.Sleep(ctx, delay)
+		if sleepErr != nil {
+			return fmt.Errorf("segment %d after %w: %w", seg.Index, lastErr, sleepErr)
 		}
 	}
-
-	return fmt.Errorf("all %d attempts: %w", downloader.attempts, lastErr)
 }
 
 // transferSegment downloads the remaining bytes of the segment, starting after

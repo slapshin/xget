@@ -100,7 +100,7 @@ Debug mode replaces the progress bars with plain timestamped lines, which makes 
 - the source each file comes from (cache, or the URL with the chosen mode: segmented with its segment count, or single stream with its resume offset)
 - transfer stats for every running download every `debug_interval` (default 5s), plus a totals line when more than one download is running
 - a completion line per file with the transferred size, duration and average speed
-- every error as it happens: retried attempts, per-segment failures and cache problems
+- every error as it happens: retried attempts, segment resumes and cache problems
 
 Debug mode has three sources, in increasing order of precedence:
 
