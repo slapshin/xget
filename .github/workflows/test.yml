@@ -27,7 +27,10 @@ jobs:
         run: go build -v ./...
 
       - name: Test
-        run: make test | tee test-output.txt
+        # pipefail: without it tee's exit status would mask a test failure
+        run: |
+          set -o pipefail
+          make test 2>&1 | tee test-output.txt
 
       - name: Coverage summary
         if: always()
