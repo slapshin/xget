@@ -1,0 +1,64 @@
+name: Test
+
+# Shared checks. CI, Release and Docker call this workflow and make their
+# build/publish jobs depend on it, so nothing is published from a commit
+# that fails tests or lint.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Build
+        run: go build -v ./...
+
+      - name: Test
+        run: make test | tee test-output.txt
+
+      - name: Coverage summary
+        if: always()
+        run: |
+          {
+            echo "### Coverage"
+            echo
+            echo "| Package | Coverage |"
+            echo "|---|---|"
+            grep -E 'coverage: [0-9.]+%' test-output.txt \
+              | sed -E 's/^ok[[:space:]]+([^[:space:]]+).*coverage: ([0-9.]+%).*/| \1 | \2 |/'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage
+          path: coverage.out
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --timeout=5m

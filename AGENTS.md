@@ -19,9 +19,8 @@ xget is a parallel file downloader with caching capabilities. It downloads files
 # Build binary (outputs to bin/xget)
 make build
 
-# Run tests (plain `go test ./...`; CI adds -race, so run with -race before pushing)
+# Run tests (-race, writes coverage.out; CI runs exactly this target)
 make test
-go test -race ./...
 
 # Run a single test
 go test -race -run TestName ./src/segment
@@ -39,6 +38,10 @@ make go-tidy     # go mod tidy -v
 # Build Docker image
 docker build -t xget .
 ```
+
+**CI gating:** `.github/workflows/test.yml` (`make test` + golangci-lint) is a reusable
+workflow; `ci.yml`, `release.yml` and `docker.yml` call it and their build/publish jobs
+`needs:` it, so nothing is released or pushed to ghcr.io from a commit that fails checks.
 
 **Before committing:** always run `make lint` — 33 linters are active (see `.golangci.yml`). Common violations: `wsl_v5` blank-line rules, `godot` missing period on block comments, `lll` line length.
 
