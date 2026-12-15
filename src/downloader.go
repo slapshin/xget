@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"xget/src/backoff"
 	"xget/src/config"
 	"xget/src/output"
 	"xget/src/redact"
@@ -25,6 +26,9 @@ type DownloadResult struct {
 // cacheLabelPrefix marks progress and debug output for transfers served by the
 // cache rather than by the origin URL.
 const cacheLabelPrefix = "[cache] "
+
+// maxRetryDelay caps the exponential backoff between transfer attempts.
+const maxRetryDelay = 5 * time.Minute
 
 // transferJob describes a single source-to-destination transfer. The source is
 // built lazily so every retry attempt starts from a fresh one.
@@ -268,7 +272,9 @@ func (downloader *Downloader) recordVerification(dest, sha256Hash string, info o
 	}
 }
 
-// transferWithRetry runs the transfer, retrying the configured number of times.
+// transferWithRetry runs the transfer up to settings.retries attempts in total
+// (the first try counts as one), backing off exponentially between attempts.
+//
 // The source is rebuilt on every attempt so that state cached by a source (such
 // as a failed range-support probe) cannot poison later attempts.
 func (downloader *Downloader) transferWithRetry(ctx context.Context, job transferJob) error {
@@ -283,14 +289,18 @@ func (downloader *Downloader) transferWithRetry(ctx context.Context, job transfe
 		lastErr = err
 
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return fmt.Errorf("transferring %s: %w", job.dest, ctx.Err())
 		}
 
 		if attempt < downloader.cfg.Settings.Retries {
+			delay := backoff.Delay(downloader.cfg.Settings.RetryDelay, attempt, maxRetryDelay)
 			downloader.reporter.Errorf("attempt %d/%d for %s from %s: %v, retrying in %s...",
-				attempt, downloader.cfg.Settings.Retries, job.dest, job.origin,
-				err, downloader.cfg.Settings.RetryDelay)
-			time.Sleep(downloader.cfg.Settings.RetryDelay)
+				attempt, downloader.cfg.Settings.Retries, job.dest, job.origin, err, delay)
+
+			sleepErr := backoff.Sleep(ctx, delay)
+			if sleepErr != nil {
+				return fmt.Errorf("transferring %s after %w: %w", job.dest, lastErr, sleepErr)
+			}
 		}
 	}
 

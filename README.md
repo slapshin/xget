@@ -217,8 +217,8 @@ cache:
 # Download settings
 settings:
   parallel: 4           # max concurrent downloads (default: 4)
-  retries: 3            # retry attempts on failure (default: 3)
-  retry_delay: 5s       # delay between retries (default: 5s)
+  retries: 3            # max attempts per transfer, first try included (default: 3)
+  retry_delay: 5s       # first retry delay, doubles per attempt up to 5m (default: 5s)
   timeout: 10m          # per-download timeout (default: 10m)
   segments_per_file: 4  # parallel segments per large file (default: 4)
   segment_min_size: 10485760  # min file size for segmented download in bytes (default: 10MB)
