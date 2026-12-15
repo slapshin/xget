@@ -9,7 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+
   build-and-release:
+    needs: checks
     runs-on: ubuntu-latest
     strategy:
       matrix:
