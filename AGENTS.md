@@ -2,6 +2,9 @@
 
 ## Project Overview
 
+Domain vocabulary (run, fetch, transfer, attempt, segment resume, origin vs source) is
+defined in `GLOSSARY.md`; use those terms in code, logs and docs.
+
 xget is a parallel file downloader with caching capabilities. It downloads files from HTTP/HTTPS and S3-compatible storage (including MinIO), with support for:
 
 - Parallel downloads with configurable concurrency
@@ -116,6 +119,12 @@ disabled entirely by `settings.single_stream: true`):
 - **download.go**: `NewDownloader(...)` / `Download()` — orchestrates per-segment range requests; invoked from `src/downloader.go`.
 - **state.go**: persistent resume state in a `.segments` file alongside `.partial` (`StatePath()`, `LoadState()`, `SaveState()`); tracks per-segment byte progress (`Written`, saved on a 1s throttle during transfer plus a final flush) so interrupted downloads resume mid-segment, not just at completed-segment boundaries.
 
+Retries happen at two levels, both with capped exponential backoff from `src/backoff/`:
+**attempts** of a whole transfer (`transferWithRetry`; `settings.retries` is the attempt
+limit, first try included; `retry_delay` doubles per attempt up to 5m) and **segment
+resumes** inside one attempt (`downloadSegment`; 2 resumes, 1s doubling up to 30s), which
+continue a failed segment from its last written byte.
+
 ### Output Layer (`src/output/`)
 
 All user-facing output goes through the `output.Reporter` interface — nothing in the
@@ -201,6 +210,7 @@ Tested:
 - `src/segment/` — state and download tests (`state_test.go`, `download_test.go`)
 - `src/output/` — bar/debug reporter behaviour, stats formatting
 - `src/redact/` — credential and URL masking
+- `src/backoff/` — delay growth, cap and cancellable wait
 - `src/main.go` — debug mode resolution and argument parsing (`main_test.go`)
 - `src/generate.go` — full table-driven tests
 - `src/downloader.go` — shared transfer pipeline (`downloader_test.go`): segmented vs
