@@ -199,17 +199,6 @@ func TestLoadStateBackwardCompat(t *testing.T) {
 			t.Errorf("segment[%d].Written = %d, want 0", i, seg.Written)
 		}
 	}
-
-	// Sanitizing must promote the done segment to fully written.
-	sanitizeSegments(state)
-
-	if got := state.Segments[0].Written; got != 500 {
-		t.Errorf("sanitized done segment Written = %d, want 500", got)
-	}
-
-	if got := state.Segments[1].Written; got != 0 {
-		t.Errorf("sanitized pending segment Written = %d, want 0", got)
-	}
 }
 
 func TestLoadStateCorrupt(t *testing.T) {

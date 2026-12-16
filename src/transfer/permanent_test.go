@@ -1,6 +1,7 @@
 package transfer_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -54,13 +55,9 @@ func TestRunPermanentStatusEndsTransfer(t *testing.T) {
 					t.Errorf("logs = %q, want no retry or resume lines", logs.String())
 				}
 
-				// A segmented attempt restarts a single-stream leftover (#20),
-				// so only single stream still holds the original bytes.
-				if segments == 1 {
-					assertFileContent(t, partialOf(dest), content[:10])
-				} else {
-					assertExists(t, partialOf(dest))
-				}
+				// Both strategies resume the single-stream leftover, so its
+				// bytes are still in staging.
+				assertStagingPrefix(t, dest, content[:10])
 
 				assertNotExists(t, dest)
 			})
@@ -154,12 +151,18 @@ func newFailingGetServer(t *testing.T, status int) (*httptest.Server, *atomic.In
 	return server, &gets
 }
 
-func assertExists(t *testing.T, path string) {
+// assertStagingPrefix fails unless dest's .partial starts with prefix; a
+// segmented attempt pre-allocates it, so it may be longer.
+func assertStagingPrefix(t *testing.T, dest string, prefix []byte) {
 	t.Helper()
 
-	_, err := os.Stat(path)
+	got, err := os.ReadFile(partialOf(dest))
 	if err != nil {
-		t.Errorf("%s: %v, want it kept", path, err)
+		t.Fatalf("%s: %v, want it kept", partialOf(dest), err)
+	}
+
+	if !bytes.HasPrefix(got, prefix) {
+		t.Errorf("%s does not start with the %d bytes written earlier", partialOf(dest), len(prefix))
 	}
 }
 

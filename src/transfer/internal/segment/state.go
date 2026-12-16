@@ -121,6 +121,11 @@ func HasState(partialPath string) bool {
 	return err == nil
 }
 
+// ReadState loads the segment state file next to partialPath.
+func ReadState(partialPath string) (*State, error) {
+	return LoadState(stateFilePath(partialPath))
+}
+
 // RemoveState deletes the segment state file next to partialPath, ignoring a
 // missing one.
 func RemoveState(partialPath string) {

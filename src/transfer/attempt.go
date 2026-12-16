@@ -98,9 +98,8 @@ func downloadSegmented(
 
 	segDownloader := segment.NewDownloader(
 		rangeSource,
-		totalSize,
+		stage.segmentedState(totalSize, opts.Segments, req.Dest, reporter),
 		stage.partialPath,
-		opts.Segments,
 		reporter,
 		req.Label,
 	)
@@ -120,7 +119,7 @@ func downloadSingleStream(
 	req Request,
 	reporter output.Reporter,
 ) error {
-	destFile, offset, err := stage.openForSingleStream()
+	destFile, offset, err := stage.openForSingleStream(req.Dest, reporter)
 	if err != nil {
 		return fmt.Errorf("creating destination file: %w", err)
 	}

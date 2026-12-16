@@ -24,50 +24,52 @@ const (
 
 // Downloader performs segmented parallel downloads of a single file.
 type Downloader struct {
-	source       storage.RangeSource
-	totalSize    int64
-	partialPath  string
-	segmentCount int
-	reporter     output.Reporter
-	fileName     string
-	stateMu      sync.Mutex
-	maxResumes   int
-	resumeDelay  time.Duration
+	source      storage.RangeSource
+	state       *State
+	partialPath string
+	reporter    output.Reporter
+	fileName    string
+	stateMu     sync.Mutex
+	maxResumes  int
+	resumeDelay time.Duration
 	// lastStateSave throttles mid-transfer state saves; guarded by stateMu.
 	lastStateSave time.Time
 }
 
-// NewDownloader creates a new segmented Downloader.
+// NewDownloader creates a Downloader that fetches whatever state still lacks
+// into partialPath. The caller decides which progress state, which must not be
+// nil, may resume from; the Downloader takes it as given, updates it in place
+// and persists it next to partialPath.
 func NewDownloader(
 	source storage.RangeSource,
-	totalSize int64,
+	state *State,
 	partialPath string,
-	segmentCount int,
 	reporter output.Reporter,
 	fileName string,
 ) *Downloader {
 	return &Downloader{
-		source:       source,
-		totalSize:    totalSize,
-		partialPath:  partialPath,
-		segmentCount: segmentCount,
-		reporter:     reporter,
-		fileName:     fileName,
-		maxResumes:   defaultMaxResumes,
-		resumeDelay:  defaultResumeDelay,
+		source:      source,
+		state:       state,
+		partialPath: partialPath,
+		reporter:    reporter,
+		fileName:    fileName,
+		maxResumes:  defaultMaxResumes,
+		resumeDelay: defaultResumeDelay,
 	}
 }
 
 // Download executes the segmented download.
 func (downloader *Downloader) Download(ctx context.Context) error {
 	statePath := stateFilePath(downloader.partialPath)
+	state := downloader.state
 
-	state, err := downloader.loadOrCreateState(statePath)
+	// The state goes to disk before the file is pre-allocated: a .partial
+	// without a state file must always be a plain prefix.
+	err := SaveState(statePath, state)
 	if err != nil {
-		return err
+		return fmt.Errorf("saving initial state: %w", err)
 	}
 
-	// Pre-allocate the file.
 	err = downloader.preallocateFile()
 	if err != nil {
 		return err
@@ -82,7 +84,7 @@ func (downloader *Downloader) Download(ctx context.Context) error {
 	defer file.Close()
 
 	// Create the shared progress tracker.
-	tracker := downloader.reporter.NewTracker(downloader.totalSize, downloader.fileName)
+	tracker := downloader.reporter.NewTracker(state.TotalSize, downloader.fileName)
 	defer tracker.Abort()
 
 	completedBytes := state.CompletedBytes()
@@ -91,7 +93,7 @@ func (downloader *Downloader) Download(ctx context.Context) error {
 	}
 
 	downloader.reporter.Debugf("segmented download %s: %d segments, %d/%d bytes already on disk",
-		downloader.fileName, len(state.Segments), completedBytes, downloader.totalSize)
+		downloader.fileName, len(state.Segments), completedBytes, state.TotalSize)
 
 	// Download incomplete segments in parallel.
 	downloadErr := downloader.downloadSegments(ctx, state, file, tracker, statePath)
@@ -117,24 +119,6 @@ func (downloader *Downloader) Download(ctx context.Context) error {
 	return nil
 }
 
-func (downloader *Downloader) loadOrCreateState(statePath string) (*State, error) {
-	state, err := LoadState(statePath)
-	if err == nil && state.TotalSize == downloader.totalSize && state.SegmentCount == downloader.segmentCount {
-		sanitizeSegments(state)
-
-		return state, nil
-	}
-
-	state = NewState(downloader.totalSize, downloader.segmentCount)
-
-	err = SaveState(statePath, state)
-	if err != nil {
-		return nil, fmt.Errorf("saving initial state: %w", err)
-	}
-
-	return state, nil
-}
-
 func (downloader *Downloader) preallocateFile() error {
 	file, err := os.OpenFile(downloader.partialPath, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -143,7 +127,7 @@ func (downloader *Downloader) preallocateFile() error {
 
 	defer file.Close()
 
-	err = file.Truncate(downloader.totalSize)
+	err = file.Truncate(downloader.state.TotalSize)
 	if err != nil {
 		return fmt.Errorf("pre-allocating file: %w", err)
 	}
@@ -323,23 +307,6 @@ func (downloader *Downloader) flushState(state *State, statePath string) error {
 	}
 
 	return nil
-}
-
-// sanitizeSegments repairs progress counters loaded from disk so that a stale
-// or hand-edited state file cannot produce invalid range requests.
-func sanitizeSegments(state *State) {
-	for i := range state.Segments {
-		seg := &state.Segments[i]
-
-		switch {
-		case seg.Done:
-			seg.Written = seg.Size()
-		case seg.Written < 0 || seg.Written > seg.Size():
-			// An out-of-range counter means the state file is corrupt; the only
-			// safe recovery is to re-download the whole segment.
-			seg.Written = 0
-		}
-	}
 }
 
 // segmentProgress records bytes written for one segment so its progress can be

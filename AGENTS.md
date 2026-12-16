@@ -143,14 +143,22 @@ mismatch.
   the source is a `RangeSource`, the size probe succeeds and reaches `SegmentMinSize`, and
   `AcceptsRanges`; any probe failure falls back to single stream) and the single-stream
   copy.
-- **staging.go**: the private `staging` helper owns the `.partial` + `.segments` pair:
-  single stream discards a segmented leftover and restarts from 0; commit discards both on
-  a mismatch and removes `.segments` on success.
+- **staging.go** / **coverage.go**: the private `staging` helper owns `.partial` and
+  `.segments` and reads them as a `coverage` (sorted covered byte ranges, `docs/adr/0003`).
+  Single stream truncates `.partial` to the prefix covered from 0 and drops `.segments`;
+  segmented builds a fresh `segment.State` for the configured count, seeding each segment
+  from the coverage that runs without a gap from its start. Staging is discarded only
+  when its bookkeeping can't be trusted (state for another size, unreadable state, a
+  single-stream `.partial` longer than the file — checked only by segmented attempts,
+  which know the probed size) and on a checksum mismatch; coverage is
+  clipped to the real `.partial` size. Commit removes `.segments` on success.
 - **internal/segment/**: splits one file into N byte ranges downloaded in parallel
-  (`NewDownloader(...).Download`). `state.go` persists per-segment progress (`Written`,
-  saved on a 1s throttle plus a final flush) in `.partial.segments` so an interrupted
-  attempt resumes mid-segment; `HasState`/`RemoveState` are the only way staging reaches
-  that file.
+  (`NewDownloader(source, state, ...).Download`). It takes the starting `State` from
+  staging and never decides what to reuse; it saves that state before pre-allocating
+  `.partial` (so a `.partial` without `.segments` is always a plain prefix), then persists
+  per-segment progress (`Written`, saved on a 1s throttle plus a final flush) so an
+  interrupted attempt resumes mid-segment. `HasState`/`ReadState`/`RemoveState` are the
+  only way staging reaches that file.
 
 Retries happen at two levels, both with capped exponential backoff from `src/backoff/`:
 **attempts** of a whole transfer (`transfer.Run`; `settings.retries` is the attempt
@@ -165,8 +173,10 @@ HTTP and S3 responses with a 4xx status other than 408, 416 and 429, an unsuppor
 scheme, an unknown alias and an unparseable `s3://` URL. 5xx and errors without a
 response stay transient. The fetch still moves on to the next candidate.
 
-Known resume gap, kept on purpose and pinned by tests: switching between segmented
-and single stream, or changing `segments_per_file`, restarts from 0 (#20).
+Switching between segmented and single stream, or changing `segments_per_file`, keeps
+the covered bytes (`docs/adr/0003`). Accepted loss: single stream keeps only the prefix
+from 0 (done segments after the first gap are re-downloaded), and a re-split loses
+covered bytes that start inside a new segment's gap.
 
 A resume range at or past the end of the file (416, or S3 `InvalidRange`) wraps
 `storage.ErrRangeNotSatisfiable`: single stream then discards staging and the next
@@ -242,7 +252,7 @@ staging is gone and the origin starts from 0.
 Bytes land in **staging** (`GLOSSARY.md`) — `<dest>.partial`, plus `.partial.segments`
 for segmented attempts — owned by `src/transfer/staging.go`:
 
-- Existing staging is resumed using Range requests
+- Existing staging is resumed using Range requests, whichever strategy wrote it
 - Only renamed to dest after its checksum matches (`verified.Commit`)
 - Failed attempts and transfers keep staging for the next one; a checksum mismatch
   discards it
@@ -286,10 +296,11 @@ Tested:
 
 - `src/config/` — comprehensive (config parsing, merging, env expansion)
 - `src/transfer/` — `transfer.Run` only (`transfer_test.go`, `permanent_test.go`):
-  segmented vs single stream, single-stream and segmented resume, segmented leftover
-  discarded by single stream, retry after a mid-body failure, a mismatch ending the
+  segmented vs single stream, single-stream and segmented resume, coverage kept across
+  strategy and segment-count changes, untrusted staging discarded, retry after a
+  mid-body failure, a mismatch ending the
   transfer, ctx cancel during backoff, permanent errors ending the transfer and
-  transient statuses still retried
+  transient statuses still retried; `coverage.go` table tests (`coverage_test.go`)
 - `src/transfer/internal/segment/` — state and download tests (`state_test.go`, `download_test.go`)
 - `src/output/` — bar/debug reporter behaviour, stats formatting
 - `src/redact/` — credential and URL masking
