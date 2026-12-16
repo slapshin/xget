@@ -185,12 +185,25 @@ Files download to `.partial` suffix during transfer:
 - Only renamed to final destination after successful checksum verification
 - Failed downloads leave partial file for next retry
 
-### Verification Sidecar (`src/sidecar.go`)
+### Verified Destination (`src/verified/`)
+
+Everything about "dest holds the content for hash X" lives behind two functions; the
+sidecar format and hashing helpers are private to the package, which has no output
+dependency:
+
+- `Check(ctx, dest, sha256, fullVerify) (Outcome, error)` — `Absent`, `Mismatch`
+  (sidecar removed), `Trusted` (sidecar matched, not re-hashed) or `Rehashed` (fresh
+  sidecar written). A directory at `dest` is an error. The caller logs the "trusting"
+  debug line on `Trusted`.
+- `Commit(ctx, partial, dest, sha256)` — hashes `partial`, renames it to `dest` and records
+  the sidecar. On mismatch `partial` is removed and the error wraps
+  `verified.ErrChecksumMismatch` (`errors.Is`). A cancelled ctx stops hashing and keeps
+  `partial`.
 
 After a file passes SHA256 verification (fresh download, cache hit, or a full re-hash of
 an existing file), `<dest>.xget` records `{sha256, size, mtime_ns}`. On later runs
-`checkExistingFile` skips re-hashing when the sidecar's hash equals the configured one and
-size/mtime are unchanged — so a 20 GB file isn't re-read on every run. The sidecar must be
+`Check` skips re-hashing when the sidecar's hash equals the configured one and
+size/mtime are unchanged — so a 20 GB file isn't re-read on every run. The sidecar is
 written *after* the rename to `dest`, since it records dest's mtime. Missing, corrupt or
 unwritable sidecars just fall back to a full hash. The sidecar
 records the `FileInfo` taken *before* hashing (so edits during hashing aren't blessed) and
@@ -217,16 +230,15 @@ Tested:
 - `src/main.go` — debug mode resolution and argument parsing (`main_test.go`)
 - `src/generate.go` — full table-driven tests
 - `src/downloader.go` — shared transfer pipeline (`downloader_test.go`): segmented vs
-  single stream, `.partial` resume, retry after a mid-body failure, checksum mismatch,
-  sidecar-based existing-file check
-- `src/sidecar.go` — verification sidecar matching (`sidecar_test.go`)
+  single stream, `.partial` resume, retry after a mid-body failure, checksum mismatch
+- `src/verified/` — `Check`/`Commit`: sidecar trust, stale size/mtime, `fullVerify`,
+  mismatch, unwritable or symlinked sidecar, cancellation (`verified_test.go`)
 - `src/storage/http.go` — HTTP/1.1 enforcement and range requests (`http_test.go`)
 
 **No tests exist for:**
 
 - `src/cache.go`
 - `src/storage/s3.go`
-- `src/checksum.go`
 
 When touching those files, consider adding tests.
 
