@@ -55,8 +55,8 @@ make build
 ### Using Docker
 
 ```bash
-# Build the image
-docker build -t xget .
+# Build the image (stamps version, commit and build date)
+make docker
 
 # Run with config file
 docker run -v $(pwd)/config.yaml:/config.yaml xget /config.yaml

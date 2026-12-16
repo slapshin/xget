@@ -13,10 +13,15 @@ RUN go mod download && go mod verify
 # Copy source code
 COPY . .
 
+# Version info stamped into the binary (passed by docker.yml / make docker)
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG DATE=unknown
+
 # Build with security flags
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
   go build \
-  -ldflags="-s -w -extldflags '-static'" \
+  -ldflags="-s -w -extldflags '-static' -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
   -trimpath \
   -o /xget \
   ./src
@@ -26,8 +31,7 @@ FROM alpine:3.20
 
 # Add metadata labels
 LABEL maintainer="xget" \
-  description="xget application" \
-  version="1.0"
+  description="xget application"
 
 # Install runtime dependencies
 RUN apk add --no-cache \

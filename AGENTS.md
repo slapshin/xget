@@ -35,8 +35,8 @@ make go-tidy     # go mod tidy -v
 # Run directly
 ./bin/xget config.yaml
 
-# Build Docker image
-docker build -t xget .
+# Build Docker image (stamps version/commit/date; plain `docker build` stamps dev/unknown)
+make docker
 ```
 
 **CI gating:** `.github/workflows/test.yml` (`make test` + golangci-lint) is a reusable
