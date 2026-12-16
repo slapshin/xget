@@ -35,10 +35,19 @@ func newStaging(dest string) staging {
 
 // openForSingleStream opens .partial for appending and returns the offset to
 // resume from. Segmented staging is cut back to the bytes that run without a
-// gap from offset 0; done segments after the first gap are lost. Single stream
-// has no probed size to check a readable state against, so a state for other
-// content survives until the checksum mismatch discards it.
-func (stage staging) openForSingleStream(dest string, reporter output.Reporter) (*os.File, int64, error) {
+// gap from offset 0; done segments after the first gap are lost. totalSize is
+// the probed file size, or 0 when the probe was skipped or failed: only a known
+// size lets staging for other content be discarded here, otherwise it survives
+// until the checksum mismatch discards it.
+func (stage staging) openForSingleStream(
+	totalSize int64,
+	dest string,
+	reporter output.Reporter,
+) (*os.File, int64, error) {
+	if !stage.trustedBy(totalSize) {
+		stage.discard()
+	}
+
 	if segment.HasState(stage.partialPath) {
 		state, loadErr := segment.ReadState(stage.partialPath)
 		if loadErr != nil {
@@ -77,12 +86,12 @@ func (stage staging) segmentedState(
 	dest string,
 	reporter output.Reporter,
 ) *segment.State {
-	cov, layout := stage.coverage(totalSize)
-	state := cov.toState(totalSize, count)
+	held, layout := stage.trustedCoverage(totalSize)
+	state := held.toState(totalSize, count)
 	target := segmentedLayout(count)
 
 	if layout != target {
-		logConversion(reporter, dest, layout, target, state.CompletedBytes(), cov.covered())
+		logConversion(reporter, dest, layout, target, state.CompletedBytes(), held.covered())
 	}
 
 	return state
@@ -112,20 +121,17 @@ func (stage staging) discard() {
 	segment.RemoveState(stage.partialPath)
 }
 
-// coverage reads what staging holds for a file of totalSize bytes, and names
-// the layout that wrote it. Staging that cannot be trusted is discarded and
-// covers nothing: a state for another size, an unreadable state, or a
-// single-stream .partial longer than the file.
-func (stage staging) coverage(totalSize int64) (coverage, string) {
+// trustedCoverage reads what staging holds for a file of totalSize bytes, and
+// names the layout that wrote it. Staging that cannot be trusted is discarded
+// first and covers nothing.
+func (stage staging) trustedCoverage(totalSize int64) (coverage, string) {
+	if !stage.trustedBy(totalSize) {
+		stage.discard()
+	}
+
 	fileSize := stage.partialSize()
 
 	if !segment.HasState(stage.partialPath) {
-		if fileSize > totalSize {
-			stage.discard()
-
-			return nil, singleStreamLayout
-		}
-
 		return coverageOfPrefix(fileSize), singleStreamLayout
 	}
 
@@ -136,23 +142,36 @@ func (stage staging) coverage(totalSize int64) (coverage, string) {
 		return nil, singleStreamLayout
 	}
 
-	if state.TotalSize != totalSize {
-		stage.discard()
+	return coverageOfState(state, fileSize), segmentedLayout(len(state.Segments))
+}
 
-		return nil, singleStreamLayout
+// trustedBy reports whether staging can belong to a file of totalSize bytes
+// (0 means unknown, which rules nothing out): a state recorded for another
+// size, or a single-stream .partial longer than the file, cannot.
+func (stage staging) trustedBy(totalSize int64) bool {
+	if totalSize <= 0 {
+		return true
 	}
 
-	return coverageOfState(state, fileSize), segmentedLayout(len(state.Segments))
+	if !segment.HasState(stage.partialPath) {
+		return stage.partialSize() <= totalSize
+	}
+
+	state, err := segment.ReadState(stage.partialPath)
+	if err != nil {
+		// Unreadable states are handled where they are read.
+		return true
+	}
+
+	return state.TotalSize == totalSize
 }
 
 // truncateToPrefix turns segmented staging into single-stream staging: .partial
 // keeps the bytes covered from offset 0 and the state file goes. .partial is
 // truncated first, so an interruption leaves a state that still matches it.
 func (stage staging) truncateToPrefix(state *segment.State, dest string, reporter output.Reporter) error {
-	cov := coverageOfState(state, stage.partialSize())
-	prefix := cov.prefix()
-
-	logConversion(reporter, dest, segmentedLayout(len(state.Segments)), singleStreamLayout, prefix, cov.covered())
+	held := coverageOfState(state, stage.partialSize())
+	prefix := held.prefix()
 
 	err := os.Truncate(stage.partialPath, prefix)
 	if errors.Is(err, os.ErrNotExist) {
@@ -162,6 +181,8 @@ func (stage staging) truncateToPrefix(state *segment.State, dest string, reporte
 	if err != nil {
 		return fmt.Errorf("truncating staging to its covered prefix: %w", err)
 	}
+
+	logConversion(reporter, dest, segmentedLayout(len(state.Segments)), singleStreamLayout, prefix, held.covered())
 
 	segment.RemoveState(stage.partialPath)
 

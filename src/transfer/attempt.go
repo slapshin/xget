@@ -32,7 +32,7 @@ func runAttempt(ctx context.Context, req Request, opts Options, reporter output.
 	if segmented {
 		err = downloadSegmented(ctx, rangeSource, totalSize, stage, req, opts, reporter)
 	} else {
-		err = downloadSingleStream(ctx, source, stage, req, reporter)
+		err = downloadSingleStream(ctx, source, totalSize, stage, req, reporter)
 	}
 
 	if err != nil {
@@ -44,7 +44,8 @@ func runAttempt(ctx context.Context, req Request, opts Options, reporter output.
 
 // chooseSegmented decides whether this attempt downloads in parallel byte
 // ranges. Any probe failure falls back to single stream rather than failing
-// the attempt.
+// the attempt. The returned size is the probed file size, also when falling
+// back, or 0 when it is unknown.
 func chooseSegmented(
 	ctx context.Context,
 	source storage.Source,
@@ -69,16 +70,16 @@ func chooseSegmented(
 	}
 
 	if totalSize < opts.SegmentMinSize {
-		return nil, 0, false
+		return nil, totalSize, false
 	}
 
 	acceptsRanges, err := rangeSource.AcceptsRanges(ctx)
 	if err != nil {
-		return nil, 0, false
+		return nil, totalSize, false
 	}
 
 	if !acceptsRanges {
-		return nil, 0, false
+		return nil, totalSize, false
 	}
 
 	return rangeSource, totalSize, true
@@ -115,11 +116,12 @@ func downloadSegmented(
 func downloadSingleStream(
 	ctx context.Context,
 	source storage.Source,
+	totalSize int64,
 	stage staging,
 	req Request,
 	reporter output.Reporter,
 ) error {
-	destFile, offset, err := stage.openForSingleStream(req.Dest, reporter)
+	destFile, offset, err := stage.openForSingleStream(totalSize, req.Dest, reporter)
 	if err != nil {
 		return fmt.Errorf("creating destination file: %w", err)
 	}

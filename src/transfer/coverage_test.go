@@ -88,19 +88,20 @@ func TestCoverageOfState(t *testing.T) {
 
 func TestCoveragePrefix(t *testing.T) {
 	tests := []struct {
-		name string
-		cov  coverage
-		want int64
+		name   string
+		ranges coverage
+		want   int64
 	}{
-		{name: "empty", cov: nil, want: 0},
-		{name: "single-stream file", cov: coverageOfPrefix(40), want: 40},
-		{name: "gap at the start", cov: coverage{{start: 10, end: 50}}, want: 0},
-		{name: "later ranges are lost", cov: coverage{{start: 0, end: 10}, {start: 50, end: 100}}, want: 10},
+		{name: "empty", ranges: nil, want: 0},
+		{name: "single-stream file", ranges: coverageOfPrefix(40), want: 40},
+		{name: "gap at the start", ranges: coverage{{start: 10, end: 50}}, want: 0},
+		{name: "later ranges are lost", ranges: coverage{{start: 0, end: 10}, {start: 50, end: 100}}, want: 10},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := test.cov.prefix(); got != test.want {
+			got := test.ranges.prefix()
+			if got != test.want {
 				t.Errorf("prefix() = %d, want %d", got, test.want)
 			}
 		})
@@ -109,52 +110,52 @@ func TestCoveragePrefix(t *testing.T) {
 
 func TestCoverageToState(t *testing.T) {
 	tests := []struct {
-		name  string
-		cov   coverage
-		count int
-		want  *segment.State
+		name   string
+		ranges coverage
+		count  int
+		want   *segment.State
 	}{
 		{
-			name:  "empty gives a fresh layout",
-			cov:   nil,
-			count: 4,
-			want:  stateWith(100, 0, 0, 0, 0),
+			name:   "empty gives a fresh layout",
+			ranges: nil,
+			count:  4,
+			want:   stateWith(100, 0, 0, 0, 0),
 		},
 		{
-			name:  "single-stream prefix seeds leading segments",
-			cov:   coverageOfPrefix(60),
-			count: 4,
-			want:  stateWith(100, 25, 25, 10, 0),
+			name:   "single-stream prefix seeds leading segments",
+			ranges: coverageOfPrefix(60),
+			count:  4,
+			want:   stateWith(100, 25, 25, 10, 0),
 		},
 		{
-			name:  "same layout round-trips",
-			cov:   coverageOfState(stateWith(100, 25, 3, 0, 25), 100),
-			count: 4,
-			want:  stateWith(100, 25, 3, 0, 25),
+			name:   "same layout round-trips",
+			ranges: coverageOfState(stateWith(100, 25, 3, 0, 25), 100),
+			count:  4,
+			want:   stateWith(100, 25, 3, 0, 25),
 		},
 		{
-			name:  "fewer segments keep what runs from each start",
-			cov:   coverageOfState(stateWith(100, 25, 3, 25, 25), 100),
-			count: 2,
-			want:  stateWith(100, 28, 50),
+			name:   "fewer segments keep what runs from each start",
+			ranges: coverageOfState(stateWith(100, 25, 3, 25, 25), 100),
+			count:  2,
+			want:   stateWith(100, 28, 50),
 		},
 		{
-			name:  "more segments split done ranges",
-			cov:   coverageOfState(stateWith(100, 50, 10), 100),
-			count: 4,
-			want:  stateWith(100, 25, 25, 10, 0),
+			name:   "more segments split done ranges",
+			ranges: coverageOfState(stateWith(100, 50, 10), 100),
+			count:  4,
+			want:   stateWith(100, 25, 25, 10, 0),
 		},
 		{
-			name:  "fully covered",
-			cov:   coverageOfPrefix(100),
-			count: 3,
-			want:  stateWith(100, 33, 33, 34),
+			name:   "fully covered",
+			ranges: coverageOfPrefix(100),
+			count:  3,
+			want:   stateWith(100, 33, 33, 34),
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := test.cov.toState(100, test.count)
+			got := test.ranges.toState(100, test.count)
 			if !reflect.DeepEqual(got, test.want) {
 				t.Errorf("toState() = %+v, want %+v", got, test.want)
 			}
