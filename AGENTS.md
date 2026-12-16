@@ -113,7 +113,8 @@ Each fetch:
    sidecar when size and mtime are unchanged)
 2. `fetch` runs `transfer.Run` over `candidates()` in order — the cache (if enabled and
    `Has` the hash), then the origin — stopping at the first success or on ctx cancel.
-   Any other failure, including a cache checksum mismatch, moves to the next candidate;
+   Any other failure, including a cache checksum mismatch or a permanent error, moves to
+   the next candidate;
    the origin's failure fails the fetch.
 3. after an origin transfer, upload to the cache: `Put`, or `Replace` when the cache
    transfer ended in a checksum mismatch, to repair the corrupt object (`docs/adr/0001`)
@@ -152,6 +153,12 @@ limit, first try included; `retry_delay` doubles per attempt up to 5m) and **seg
 resumes** inside one attempt (`downloadSegment`; 2 resumes, 1s doubling up to 30s), which
 continue a failed segment from its last written byte. A checksum mismatch or ctx
 cancellation ends the transfer without further attempts (`docs/adr/0001`).
+
+A **permanent error** (`storage.ErrPermanent`, `docs/adr/0002`) ends the transfer too,
+and stops segment resumes, but keeps staging. Only `src/storage` classifies errors:
+HTTP and S3 responses with a 4xx status other than 408, 416 and 429, an unsupported
+scheme, an unknown alias and an unparseable `s3://` URL. 5xx and errors without a
+response stay transient. The fetch still moves on to the next candidate.
 
 Known resume gap, kept on purpose and pinned by tests: switching between segmented
 and single stream, or changing `segments_per_file`, restarts from 0 (#20).
@@ -273,10 +280,11 @@ case the quick check can't catch).
 Tested:
 
 - `src/config/` — comprehensive (config parsing, merging, env expansion)
-- `src/transfer/` — `transfer.Run` only (`transfer_test.go`): segmented vs single
-  stream, single-stream and segmented resume, segmented leftover discarded by single
-  stream, retry after a mid-body failure, a mismatch ending the transfer, ctx cancel
-  during backoff
+- `src/transfer/` — `transfer.Run` only (`transfer_test.go`, `permanent_test.go`):
+  segmented vs single stream, single-stream and segmented resume, segmented leftover
+  discarded by single stream, retry after a mid-body failure, a mismatch ending the
+  transfer, ctx cancel during backoff, permanent errors ending the transfer and
+  transient statuses still retried
 - `src/transfer/internal/segment/` — state and download tests (`state_test.go`, `download_test.go`)
 - `src/output/` — bar/debug reporter behaviour, stats formatting
 - `src/redact/` — credential and URL masking
@@ -294,11 +302,11 @@ Tested:
 - `src/cache.go` — `Has`/`Put`/`Replace`/`NewSource` against the fake store, refusal to
   upload unverified bytes, one S3 client per store and retry of a failed build (`cache_test.go`)
 
-**No tests exist for:**
+- `src/storage/` — permanent-error classification for HTTP, S3 and `NewSource`
+  (`permanent_test.go`), S3 `Download` against an httptest server (`s3_test.go`)
 
-- `src/storage/s3.go`
-
-When touching those files, consider adding tests.
+`src/storage/s3.go` has no tests for `Upload`, `Exists` or client construction; when
+touching those, consider adding tests.
 
 ## Output / Logging
 

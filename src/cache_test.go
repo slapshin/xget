@@ -295,6 +295,9 @@ type fakeStore struct {
 	failAt int64
 	// onSource, when set, runs each time a source is opened.
 	onSource func()
+	// vanished makes every object read as missing once Exists has reported
+	// it, like an object deleted between the check and the transfer.
+	vanished bool
 
 	mu      sync.Mutex
 	objects map[string][]byte
@@ -347,7 +350,7 @@ func (store *fakeStore) Source(_ context.Context, key string) (storage.Source, e
 
 	data, ok := store.object(key)
 
-	return &memSource{data: data, missing: !ok, failAt: store.failAt}, nil
+	return &memSource{data: data, missing: !ok || store.vanished, failAt: store.failAt}, nil
 }
 
 func (store *fakeStore) object(key string) ([]byte, bool) {
@@ -367,8 +370,9 @@ func (store *fakeStore) uploadCount() int {
 }
 
 var (
-	// errNoSuchObject is what memSource reports for a missing object.
-	errNoSuchObject = errors.New("no such object")
+	// errNoSuchObject is what memSource reports for a missing object; like
+	// S3's NoSuchKey it is permanent.
+	errNoSuchObject = fmt.Errorf("%w: no such object", storage.ErrPermanent)
 	// errSourceBroken is what memSource reports on reaching failAt.
 	errSourceBroken = errors.New("connection reset")
 )

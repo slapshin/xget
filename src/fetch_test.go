@@ -11,11 +11,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"xget/src/config"
 	"xget/src/output"
+	"xget/src/storage"
 	"xget/src/verified"
 )
 
@@ -272,4 +274,69 @@ func (buffer *syncBuffer) String() string {
 	defer buffer.mu.Unlock()
 
 	return buffer.buf.String()
+}
+
+func TestFetchVanishedCacheObjectFallsBackToOrigin(t *testing.T) {
+	content := []byte(strings.Repeat("abcdefghij", 200))
+	origin := newOriginServer(t, content)
+
+	store := newFakeStore(map[string][]byte{hashOf(content): content})
+	store.vanished = true
+
+	var cacheAttempts atomic.Int64
+
+	store.onSource = func() { cacheAttempts.Add(1) }
+
+	dest := filepath.Join(t.TempDir(), "file.bin")
+	cfg := &config.Config{
+		Settings: testSettings(),
+		Files:    []config.FileEntry{{URL: origin.URL, Dest: dest, SHA256: hashOf(content)}},
+	}
+
+	logs := &syncBuffer{}
+	reporter := output.NewDebugReporter(context.Background(), logs, logs, time.Hour)
+	results := NewDownloader(cfg, &Cache{store: store}, reporter).Download(context.Background())
+
+	if results[0].Error != nil {
+		t.Fatalf("result error = %v, want the origin to serve the file", results[0].Error)
+	}
+
+	assertFileContent(t, dest, content)
+
+	if cacheAttempts.Load() != 1 {
+		t.Errorf("cache transfer made %d attempts, want 1 for a missing object", cacheAttempts.Load())
+	}
+
+	ranges := origin.ranges()
+	if !slices.Equal(ranges, []string{""}) {
+		t.Errorf("origin ranges = %q, want one request from the start", ranges)
+	}
+}
+
+func TestFetchOriginNotFoundFailsAtOnce(t *testing.T) {
+	var requests atomic.Int64
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	dest := filepath.Join(t.TempDir(), "file.bin")
+	cfg := &config.Config{
+		Settings: testSettings(),
+		Files:    []config.FileEntry{{URL: origin.URL, Dest: dest, SHA256: hashOf([]byte("content"))}},
+	}
+
+	logs := &syncBuffer{}
+	reporter := output.NewDebugReporter(context.Background(), logs, logs, time.Hour)
+	results := NewDownloader(cfg, &Cache{store: newFakeStore(nil)}, reporter).Download(context.Background())
+
+	if !errors.Is(results[0].Error, storage.ErrPermanent) {
+		t.Fatalf("result error = %v, want storage.ErrPermanent", results[0].Error)
+	}
+
+	if requests.Load() != 1 {
+		t.Errorf("origin got %d requests, want 1", requests.Load())
+	}
 }

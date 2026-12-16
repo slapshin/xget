@@ -50,6 +50,12 @@ the attempt it belongs to. A segment gets a limited number of resumes; running
 out of them fails the attempt.
 _Avoid_: segment attempt, segment retry
 
+**Permanent error**:
+A failure another attempt would repeat, such as a 404, a 403 or an unknown
+alias. It ends the transfer without further attempts or segment resumes, but
+keeps staging; the fetch still moves on to the next source (ADR 0002).
+_Avoid_: fatal error, non-retryable error
+
 ## Where bytes come from
 
 **Origin**:

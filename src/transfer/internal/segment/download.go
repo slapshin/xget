@@ -241,6 +241,11 @@ func (downloader *Downloader) downloadSegment(
 			return lastErr
 		}
 
+		// A resume would get the same answer (404, 403): fail the attempt now.
+		if errors.Is(err, storage.ErrPermanent) {
+			return lastErr
+		}
+
 		if resume == downloader.maxResumes {
 			return fmt.Errorf("segment %d after %d resumes: %w", seg.Index, resume, lastErr)
 		}

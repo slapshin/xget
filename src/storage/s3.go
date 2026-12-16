@@ -14,6 +14,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"xget/src/config"
+	"xget/src/redact"
 )
 
 // S3Source implements Source for S3/MinIO storage.
@@ -63,7 +64,7 @@ func newS3Source(url string, aliases map[string]config.Alias) (*S3Source, error)
 
 	alias, exists := aliases[aliasName]
 	if !exists {
-		return nil, fmt.Errorf("alias %q not found", aliasName)
+		return nil, fmt.Errorf("%w: alias %q not found", ErrPermanent, aliasName)
 	}
 
 	bucket, err := NewS3Bucket(context.Background(), alias)
@@ -81,7 +82,8 @@ func parseS3URL(url string) (string, string, error) {
 
 	parts := strings.SplitN(withoutScheme, "/", 2)
 	if len(parts) < 2 {
-		return "", "", fmt.Errorf("invalid s3 URL format: %s (expected s3://alias/path)", url)
+		return "", "", fmt.Errorf("%w: invalid s3 URL format: %s (expected s3://alias/path)",
+			ErrPermanent, redact.URL(url))
 	}
 
 	return parts[0], parts[1], nil
@@ -138,7 +140,7 @@ func (s3Source *S3Source) Download(ctx context.Context, offset int64) (io.ReadCl
 			return nil, 0, fmt.Errorf("resuming at byte %d: %w", offset, ErrRangeNotSatisfiable)
 		}
 
-		return nil, 0, fmt.Errorf("getting object: %w", err)
+		return nil, 0, classifyS3Error(fmt.Errorf("getting object: %w", err))
 	}
 
 	totalSize, err := s3TotalSize(result, offset)
@@ -168,6 +170,19 @@ func isInvalidRange(err error) bool {
 	}
 
 	return apiErr.ErrorCode() == "InvalidRange"
+}
+
+// classifyS3Error marks err ErrPermanent when the S3 response carries a
+// permanent HTTP status (NoSuchKey, AccessDenied, NoSuchBucket, bad
+// credentials), using the same rule as HTTP sources.
+func classifyS3Error(err error) error {
+	var statusErr interface{ HTTPStatusCode() int }
+
+	if !errors.As(err, &statusErr) {
+		return err
+	}
+
+	return markPermanent(err, statusErr.HTTPStatusCode())
 }
 
 // s3TotalSize returns the object size from a GetObject reply, checking that a
@@ -207,7 +222,7 @@ func (s3Source *S3Source) GetSize(ctx context.Context) (int64, error) {
 
 	result, err := s3Source.client.HeadObject(ctx, input)
 	if err != nil {
-		return 0, fmt.Errorf("head object: %w", err)
+		return 0, classifyS3Error(fmt.Errorf("head object: %w", err))
 	}
 
 	if result.ContentLength == nil {
@@ -227,7 +242,7 @@ func (s3Source *S3Source) DownloadRange(ctx context.Context, start, end int64) (
 
 	result, err := s3Source.client.GetObject(ctx, input)
 	if err != nil {
-		return nil, fmt.Errorf("getting object range: %w", err)
+		return nil, classifyS3Error(fmt.Errorf("getting object range: %w", err))
 	}
 
 	return result.Body, nil

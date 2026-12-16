@@ -83,7 +83,7 @@ func (httpSource *HTTPSource) Download(ctx context.Context, offset int64) (io.Re
 	default:
 		resp.Body.Close()
 
-		return nil, 0, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, 0, statusError(resp.StatusCode, "200 or 206")
 	}
 }
 
@@ -173,7 +173,7 @@ func (httpSource *HTTPSource) GetSize(ctx context.Context) (int64, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return 0, statusError(resp.StatusCode, "200")
 	}
 
 	contentLength := resp.Header.Get("Content-Length")
@@ -223,7 +223,16 @@ func (httpSource *HTTPSource) DownloadRange(ctx context.Context, start, end int6
 
 	resp.Body.Close()
 
-	return nil, fmt.Errorf("unexpected status code: %d (expected 206)", resp.StatusCode)
+	return nil, statusError(resp.StatusCode, "206")
+}
+
+// statusError reports an unexpected HTTP status, marked ErrPermanent when
+// another attempt would get the same answer.
+func statusError(status int, expected string) error {
+	err := fmt.Errorf("unexpected status code: %d %s (expected %s)",
+		status, http.StatusText(status), expected)
+
+	return markPermanent(err, status)
 }
 
 // skipPrefix discards the first count bytes of a body that ignored the Range

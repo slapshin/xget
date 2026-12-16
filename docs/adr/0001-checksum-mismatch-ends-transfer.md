@@ -20,7 +20,7 @@ The cache is keyed by content hash, and `Cache.Put` skips objects that already e
 ## Decision
 
 1. **A checksum mismatch ends the transfer.** `transfer.Run` makes no further attempt against that source. The staging files are discarded and the error wraps `verified.ErrChecksumMismatch`.
-2. **Only a checksum mismatch and ctx cancellation end a transfer early.** Every other error is still retried up to the attempt limit. Ending early on permanent errors (HTTP 4xx, bad configuration) is a separate decision (#21).
+2. **Only a checksum mismatch and ctx cancellation end a transfer early.** Every other error is still retried up to the attempt limit. Permanent errors (HTTP 4xx, bad configuration) were later added to this list by ADR 0002 (#21).
 3. **The fetch moves on to the next source after a mismatch.** A cache transfer that ends in a mismatch is logged as an error naming the content hash, and the origin then transfers from scratch. When the origin succeeds, the fetch **replaces** the cache object (`Cache.Replace`) instead of skipping it, so the corrupt object is repaired. A mismatch from the origin, which is the last source, fails the fetch.
 
 ## Consequences
