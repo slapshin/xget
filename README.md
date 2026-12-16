@@ -489,8 +489,6 @@ xget/
 │   ├── main.go              # Application entry point
 │   ├── downloader.go        # Core download orchestration
 │   ├── cache.go             # S3-based caching layer
-│   ├── checksum.go          # SHA256 verification
-│   ├── sidecar.go           # .xget verification sidecar
 │   ├── progress.go          # Progress bar wrapper
 │   ├── generate.go          # Config generation from a directory
 │   ├── configprint.go       # Effective-config printer (with masking)
@@ -498,6 +496,7 @@ xget/
 │   │   ├── config.go        # YAML loading and validation
 │   │   ├── types.go         # Config structures
 │   │   └── env.go           # Environment variable expansion
+│   ├── verified/            # SHA256 verification and .xget sidecar
 │   ├── segment/             # Segmented download support
 │   │   ├── download.go      # Parallel segment orchestration
 │   │   ├── state.go         # Segment state persistence

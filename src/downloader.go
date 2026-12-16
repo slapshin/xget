@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"xget/src/redact"
 	"xget/src/segment"
 	"xget/src/storage"
+	"xget/src/verified"
 )
 
 // DownloadResult represents the result of a single file download.
@@ -118,7 +120,7 @@ func (downloader *Downloader) downloadFile(ctx context.Context, file config.File
 	downloader.reporter.Debugf("queued %s from %s (sha256 %s)", file.Dest, redact.URL(file.URL), file.SHA256)
 
 	// Check if destination file already exists with correct hash.
-	exists, err := downloader.checkExistingFile(file)
+	exists, err := downloader.checkExistingFile(ctx, file)
 	if err != nil {
 		return fmt.Errorf("checking existing file: %w", err)
 	}
@@ -221,55 +223,19 @@ func (downloader *Downloader) uploadToCache(ctx context.Context, file config.Fil
 	}
 }
 
-func (downloader *Downloader) checkExistingFile(file config.FileEntry) (bool, error) {
-	info, err := os.Stat(file.Dest)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-
+// checkExistingFile reports whether file.Dest already holds the expected
+// content, so the fetch can be skipped.
+func (downloader *Downloader) checkExistingFile(ctx context.Context, file config.FileEntry) (bool, error) {
+	outcome, err := verified.Check(ctx, file.Dest, file.SHA256, downloader.cfg.Settings.IsFullVerify())
 	if err != nil {
 		return false, err
 	}
 
-	// File exists, verify hash.
-	if info.IsDir() {
-		return false, fmt.Errorf("destination is a directory")
+	if outcome == verified.Trusted {
+		downloader.reporter.Debugf("trusting sidecar of %s (size and mtime unchanged)", file.Dest)
 	}
 
-	trustSidecar := !downloader.cfg.Settings.IsFullVerify()
-	if trustSidecar && sidecarMatches(file.Dest, file.SHA256, info) {
-		downloader.reporter.Debugf("trusting %s for %s (size and mtime unchanged)",
-			sidecarPath(file.Dest), file.Dest)
-
-		return true, nil
-	}
-
-	valid, err := VerifyFileSHA256(file.Dest, file.SHA256)
-	if err != nil {
-		removeSidecar(file.Dest)
-
-		return false, err
-	}
-
-	if !valid {
-		removeSidecar(file.Dest)
-
-		return false, nil
-	}
-
-	downloader.recordVerification(file.Dest, file.SHA256, info)
-
-	return true, nil
-}
-
-// recordVerification writes the sidecar that lets later runs skip re-hashing
-// dest. Failing to write it only costs a re-hash next time, so it is not fatal.
-func (downloader *Downloader) recordVerification(dest, sha256Hash string, info os.FileInfo) {
-	err := writeSidecar(dest, sha256Hash, info)
-	if err != nil {
-		removeSidecar(dest)
-		downloader.reporter.Debugf("recording verification of %s: %v", dest, err)
-	}
+	return outcome.Verified(), nil
 }
 
 // transferWithRetry runs the transfer up to settings.retries attempts in total
@@ -333,12 +299,15 @@ func (downloader *Downloader) transfer(ctx context.Context, job transferJob) err
 		}
 	}
 
-	err = finalizeDownload(partialPath, job)
+	err = verified.Commit(ctx, partialPath, job.dest, job.sha256)
+	if errors.Is(err, verified.ErrChecksumMismatch) {
+		// Commit already removed .partial; its segment state is useless too.
+		os.Remove(segment.StatePath(partialPath))
+	}
+
 	if err != nil {
 		return err
 	}
-
-	downloader.recordFinalizedDownload(job)
 
 	// Clean up segment state file after successful finalization.
 	if segmented {
@@ -346,20 +315,6 @@ func (downloader *Downloader) transfer(ctx context.Context, job transferJob) err
 	}
 
 	return nil
-}
-
-// recordFinalizedDownload writes the sidecar for a download that was just
-// verified and renamed into place.
-func (downloader *Downloader) recordFinalizedDownload(job transferJob) {
-	info, err := os.Stat(job.dest)
-	if err != nil {
-		removeSidecar(job.dest)
-		downloader.reporter.Debugf("recording verification of %s: %v", job.dest, err)
-
-		return
-	}
-
-	downloader.recordVerification(job.dest, job.sha256, info)
 }
 
 func (downloader *Downloader) trySegmentedDownload(
@@ -493,27 +448,6 @@ func (downloader *Downloader) performDownload(
 
 	if err := destFile.Close(); err != nil {
 		return fmt.Errorf("closing file: %w", err)
-	}
-
-	return nil
-}
-
-func finalizeDownload(partialPath string, job transferJob) error {
-	valid, err := VerifyFileSHA256(partialPath, job.sha256)
-	if err != nil {
-		return fmt.Errorf("verifying checksum: %w", err)
-	}
-
-	if !valid {
-		os.Remove(partialPath)
-		os.Remove(segment.StatePath(partialPath))
-
-		return fmt.Errorf("checksum mismatch for %s", job.dest)
-	}
-
-	err = os.Rename(partialPath, job.dest)
-	if err != nil {
-		return fmt.Errorf("renaming file: %w", err)
 	}
 
 	return nil
