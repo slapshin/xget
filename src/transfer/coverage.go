@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"cmp"
+	"math"
 	"slices"
 
 	"xget/src/transfer/internal/segment"
@@ -76,7 +77,7 @@ func (cover coverage) covered() int64 {
 // prefix returns how many bytes run without a gap from offset 0: all that
 // single stream can resume from.
 func (cover coverage) prefix() int64 {
-	return cover.runFrom(0, -1)
+	return cover.runFrom(0, math.MaxInt64)
 }
 
 // toState lays out count fresh segments over totalSize bytes, each resuming
@@ -94,7 +95,7 @@ func (cover coverage) toState(totalSize int64, count int) *segment.State {
 }
 
 // runFrom returns how many bytes are covered without a gap from offset,
-// stopping at limit unless limit is negative.
+// stopping at limit.
 func (cover coverage) runFrom(offset, limit int64) int64 {
 	for _, current := range cover {
 		if current.start > offset {
@@ -105,12 +106,7 @@ func (cover coverage) runFrom(offset, limit int64) int64 {
 			continue
 		}
 
-		end := current.end
-		if limit >= 0 {
-			end = min(end, limit)
-		}
-
-		return end - offset
+		return min(current.end, limit) - offset
 	}
 
 	return 0

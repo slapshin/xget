@@ -226,9 +226,7 @@ func TestRunSingleStreamKeepsSegmentedPrefix(t *testing.T) {
 	assertFileContent(t, dest, content)
 	assertNoStaging(t, dest)
 
-	if got := server.ranges(); len(got) != 1 || got[0] != "bytes=600-" {
-		t.Errorf("ranges requested = %q, want [\"bytes=600-\"]", got)
-	}
+	assertRanges(t, server.ranges(), "bytes=600-")
 
 	if !strings.Contains(logs.String(), "segmented(4) -> single stream, keeping 600 of 1100 bytes") {
 		t.Errorf("debug output %q does not report the conversion", logs.String())
@@ -336,6 +334,38 @@ func TestRunSegmentedDiscardsUntrustedStaging(t *testing.T) {
 			assertRanges(t, server.ranges(), "bytes=0-499", "bytes=500-999", "bytes=1000-1499", "bytes=1500-1999")
 		})
 	}
+}
+
+func TestRunSingleStreamDiscardsStateForAnotherSize(t *testing.T) {
+	server := newRangeServer(t, content)
+	reporter, _ := newTestReporter(t)
+	dest := filepath.Join(t.TempDir(), "file.bin")
+
+	// A state for other content: its prefix must not be resumed.
+	writeTestFile(t, partialOf(dest), content)
+
+	state := segment.NewState(int64(len(content))+1, 4)
+	state.Segments[0].Done = true
+	state.Segments[0].Written = state.Segments[0].Size()
+
+	err := segment.SaveState(statesOf(dest), state)
+	if err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	// Segments are enabled, but the probed size is below the minimum, so the
+	// attempt falls back to single stream knowing the size.
+	opts := testOptions(4)
+	opts.SegmentMinSize = int64(len(content)) + 1
+
+	err = transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)), opts, reporter)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	assertFileContent(t, dest, content)
+	assertNoStaging(t, dest)
+	assertRanges(t, server.ranges(), "")
 }
 
 func TestRunSegmentedIgnoresOrphanState(t *testing.T) {
