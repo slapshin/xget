@@ -334,6 +334,7 @@ Downloads are saved with a `.partial` suffix during transfer:
 - Existing partial files are automatically resumed using HTTP Range requests
 - Only renamed to final destination after successful checksum verification
 - Failed downloads leave partial file intact for next retry attempt
+- A checksum mismatch discards the partial file and is not retried against the same source
 
 ### Verification Sidecar
 
@@ -497,10 +498,11 @@ xget/
 │   │   ├── types.go         # Config structures
 │   │   └── env.go           # Environment variable expansion
 │   ├── verified/            # SHA256 verification and .xget sidecar
-│   ├── segment/             # Segmented download support
-│   │   ├── download.go      # Parallel segment orchestration
-│   │   ├── state.go         # Segment state persistence
-│   │   └── progress.go      # Thread-safe progress tracking
+│   ├── transfer/            # One entry's bytes from one source, all attempts
+│   │   ├── transfer.go      # Run: attempt loop with backoff
+│   │   ├── attempt.go       # Segmented vs single-stream choice
+│   │   ├── staging.go       # .partial / .segments pair
+│   │   └── internal/segment/ # Parallel segment download and state persistence
 │   └── storage/             # Download source abstractions
 │       ├── storage.go       # Source interface
 │       ├── http.go          # HTTP/HTTPS implementation
