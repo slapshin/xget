@@ -63,5 +63,7 @@ jobs:
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          # Pinned so a linter release cannot break CI (and block releases)
+          # without a code change; `make lint` requires the same version.
+          version-file: .golangci-lint-version
           args: --timeout=5m

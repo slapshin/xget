@@ -477,7 +477,7 @@ xget config.yaml
 # Build binary
 make build
 
-# Run linter
+# Run linter (requires the golangci-lint version pinned in .golangci-lint-version)
 make lint
 
 # Update dependencies
@@ -513,7 +513,8 @@ xget/
 ├── Makefile                 # Build commands
 ├── Dockerfile               # Docker build
 ├── config.yaml.template     # Configuration example
-└── .golangci.yml           # Linter configuration
+├── .golangci.yml           # Linter configuration
+└── .golangci-lint-version  # golangci-lint version used by CI and make lint
 ```
 
 ### Testing

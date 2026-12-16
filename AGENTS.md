@@ -25,7 +25,7 @@ make test
 # Run a single test
 go test -race -run TestName ./src/transfer
 
-# Run linter (golangci-lint, 5m timeout)
+# Run linter (golangci-lint, 5m timeout; requires the version in .golangci-lint-version)
 make lint
 
 # Update dependencies
@@ -42,6 +42,11 @@ make docker
 **CI gating:** `.github/workflows/test.yml` (`make test` + golangci-lint) is a reusable
 workflow; `ci.yml`, `release.yml` and `docker.yml` call it and their build/publish jobs
 `needs:` it, so nothing is released or pushed to ghcr.io from a commit that fails checks.
+
+**golangci-lint version:** pinned in `.golangci-lint-version`, the single source: CI reads it
+through the action's `version-file`, and `make lint` stops when the installed version differs.
+Bump it deliberately: edit that file, install the new version, run `make lint`, fix the new
+findings and open a PR with both.
 
 **Before committing:** always run `make lint` — 33 linters are active (see `.golangci.yml`). Common violations: `wsl_v5` blank-line rules, `godot` missing period on block comments, `lll` line length.
 
