@@ -91,6 +91,86 @@ func TestRunResumesSingleStreamPartial(t *testing.T) {
 	}
 }
 
+func TestRunResumeAgainstServerIgnoringRange(t *testing.T) {
+	// Like Cloudflare on a cold cache miss: every GET gets 200 and the whole body.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content)
+	}))
+	t.Cleanup(server.Close)
+
+	reporter, _ := newTestReporter(t)
+	dest := filepath.Join(t.TempDir(), "file.bin")
+	writeTestFile(t, partialOf(dest), content[:len(content)/2])
+
+	err := transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)),
+		testOptions(1), reporter)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	assertFileContent(t, dest, content)
+	assertNoStaging(t, dest)
+}
+
+func TestRunRangeNotSatisfiable(t *testing.T) {
+	tests := []struct {
+		name         string
+		partial      []byte
+		wantAttempts int64
+	}{
+		{
+			name:         "complete partial is committed",
+			partial:      content,
+			wantAttempts: 1,
+		},
+		{
+			name:         "partial past the end restarts from zero",
+			partial:      append(append([]byte(nil), content...), "garbage"...),
+			wantAttempts: 2,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// ServeContent answers a range at or past the end with 416 and
+			// "Content-Range: bytes */<size>".
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "file.bin", time.Time{}, bytes.NewReader(content))
+			}))
+			t.Cleanup(server.Close)
+
+			reporter, _ := newTestReporter(t)
+			dest := filepath.Join(t.TempDir(), "file.bin")
+			writeTestFile(t, partialOf(dest), test.partial)
+
+			req := newRequest(server.URL, dest, hashOf(content))
+
+			var attempts atomic.Int64
+
+			newSource := req.NewSource
+			req.NewSource = func(ctx context.Context) (storage.Source, error) {
+				attempts.Add(1)
+
+				return newSource(ctx)
+			}
+
+			err := transfer.Run(context.Background(), req, testOptions(1), reporter)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			assertFileContent(t, dest, content)
+			assertNoStaging(t, dest)
+
+			if attempts.Load() != test.wantAttempts {
+				t.Errorf("made %d attempts, want %d", attempts.Load(), test.wantAttempts)
+			}
+		})
+	}
+}
+
 func TestRunResumesSegmentedStaging(t *testing.T) {
 	server := newRangeServer(t, content)
 	reporter, _ := newTestReporter(t)

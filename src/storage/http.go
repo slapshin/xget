@@ -71,37 +71,91 @@ func (httpSource *HTTPSource) Download(ctx context.Context, offset int64) (io.Re
 		return nil, 0, fmt.Errorf("executing request: %w", err)
 	}
 
-	// Check for successful response.
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return fullBodyFrom(resp, offset)
+	case http.StatusPartialContent:
+		return partialBodyFrom(resp, offset)
+	case http.StatusRequestedRangeNotSatisfiable:
+		resp.Body.Close()
+
+		return rangeNotSatisfiable(resp, offset)
+	default:
 		resp.Body.Close()
 
 		return nil, 0, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
-
-	totalSize := parseTotalSize(resp, offset)
-
-	return resp.Body, totalSize, nil
 }
 
-func parseTotalSize(resp *http.Response, offset int64) int64 {
-	if resp.StatusCode != http.StatusPartialContent {
-		return resp.ContentLength
+// fullBodyFrom serves offset from a 200 reply. Some CDNs (e.g. Cloudflare on
+// a cache miss) ignore the Range header and send the whole body, so the
+// prefix already in staging is skipped.
+func fullBodyFrom(resp *http.Response, offset int64) (io.ReadCloser, int64, error) {
+	if offset > 0 {
+		err := skipPrefix(resp.Body, offset)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
+	return resp.Body, resp.ContentLength, nil
+}
+
+// partialBodyFrom checks that a 206 reply starts at offset and returns it
+// with the total size from Content-Range, when the server knows it.
+func partialBodyFrom(resp *http.Response, offset int64) (io.ReadCloser, int64, error) {
 	contentRange := resp.Header.Get("Content-Range")
-	if contentRange == "" {
-		return offset + resp.ContentLength
+
+	start, total, ok := parseContentRange(contentRange)
+	if !ok {
+		return resp.Body, offset + resp.ContentLength, nil
 	}
 
-	// Format: bytes start-end/total.
-	var start, end, total int64
+	if start != offset {
+		resp.Body.Close()
 
-	_, err := fmt.Sscanf(contentRange, "bytes %d-%d/%d", &start, &end, &total)
+		return nil, 0, fmt.Errorf("server sent range %q for offset %d", contentRange, offset)
+	}
+
+	if total < 0 {
+		total = offset + resp.ContentLength
+	}
+
+	return resp.Body, total, nil
+}
+
+// parseContentRange reads "bytes start-end/total". The total is -1 when the
+// server does not know it ("bytes 0-19/*"); a missing or unparsable header
+// reports false.
+func parseContentRange(contentRange string) (int64, int64, bool) {
+	var start, end int64
+
+	_, err := fmt.Sscanf(contentRange, "bytes %d-%d/", &start, &end)
 	if err != nil {
-		return offset + resp.ContentLength
+		return 0, 0, false
 	}
 
-	return total
+	_, totalText, _ := strings.Cut(contentRange, "/")
+
+	total, err := strconv.ParseInt(totalText, 10, 64)
+	if err != nil {
+		return start, -1, true
+	}
+
+	return start, total, true
+}
+
+// rangeNotSatisfiable reads a 416 reply: an offset equal to the size in
+// "Content-Range: bytes */size" means staging already holds the whole file.
+func rangeNotSatisfiable(resp *http.Response, offset int64) (io.ReadCloser, int64, error) {
+	var total int64
+
+	_, err := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes */%d", &total)
+	if err == nil && total == offset {
+		return http.NoBody, total, nil
+	}
+
+	return nil, 0, fmt.Errorf("resuming at byte %d: %w", offset, ErrRangeNotSatisfiable)
 }
 
 // GetSize returns the total size of the file using HEAD request.
@@ -158,11 +212,9 @@ func (httpSource *HTTPSource) DownloadRange(ctx context.Context, start, end int6
 	// caller still receives exactly the requested range.
 	if resp.StatusCode == http.StatusOK {
 		if start > 0 {
-			_, err = io.CopyN(io.Discard, resp.Body, start)
+			err = skipPrefix(resp.Body, start)
 			if err != nil {
-				resp.Body.Close()
-
-				return nil, fmt.Errorf("discarding %d bytes before range start: %w", start, err)
+				return nil, err
 			}
 		}
 
@@ -172,6 +224,19 @@ func (httpSource *HTTPSource) DownloadRange(ctx context.Context, start, end int6
 	resp.Body.Close()
 
 	return nil, fmt.Errorf("unexpected status code: %d (expected 206)", resp.StatusCode)
+}
+
+// skipPrefix discards the first count bytes of a body that ignored the Range
+// header, closing it on error.
+func skipPrefix(body io.ReadCloser, count int64) error {
+	_, err := io.CopyN(io.Discard, body, count)
+	if err != nil {
+		body.Close()
+
+		return fmt.Errorf("discarding %d bytes before range start: %w", count, err)
+	}
+
+	return nil
 }
 
 // limitedReadCloser reads at most a fixed number of bytes from the underlying

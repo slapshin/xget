@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 
 	"xget/src/config"
 )
@@ -132,25 +134,68 @@ func (s3Source *S3Source) Download(ctx context.Context, offset int64) (io.ReadCl
 
 	result, err := s3Source.client.GetObject(ctx, input)
 	if err != nil {
+		if isInvalidRange(err) {
+			return nil, 0, fmt.Errorf("resuming at byte %d: %w", offset, ErrRangeNotSatisfiable)
+		}
+
 		return nil, 0, fmt.Errorf("getting object: %w", err)
 	}
 
-	// Calculate total size.
-	var totalSize int64
+	totalSize, err := s3TotalSize(result, offset)
+	if err != nil {
+		result.Body.Close()
 
-	if result.ContentRange != nil {
-		// Parse Content-Range for total size.
-		var start, end int64
+		return nil, 0, err
+	}
 
-		_, parseErr := fmt.Sscanf(*result.ContentRange, "bytes %d-%d/%d", &start, &end, &totalSize)
-		if parseErr != nil {
-			totalSize = offset + *result.ContentLength
+	// A store that ignored the Range header sent the whole object.
+	if offset > 0 && result.ContentRange == nil {
+		err = skipPrefix(result.Body, offset)
+		if err != nil {
+			return nil, 0, err
 		}
-	} else if result.ContentLength != nil {
-		totalSize = *result.ContentLength
 	}
 
 	return result.Body, totalSize, nil
+}
+
+// isInvalidRange reports whether S3 refused a range starting past the object.
+func isInvalidRange(err error) bool {
+	var apiErr smithy.APIError
+
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+
+	return apiErr.ErrorCode() == "InvalidRange"
+}
+
+// s3TotalSize returns the object size from a GetObject reply, checking that a
+// ranged reply starts at offset.
+func s3TotalSize(result *s3.GetObjectOutput, offset int64) (int64, error) {
+	var contentLength int64
+	if result.ContentLength != nil {
+		contentLength = *result.ContentLength
+	}
+
+	if result.ContentRange == nil {
+		return contentLength, nil
+	}
+
+	start, totalSize, ok := parseContentRange(*result.ContentRange)
+	if !ok {
+		return offset + contentLength, nil
+	}
+
+	if start != offset {
+		return 0, fmt.Errorf("server sent range %q for offset %d", *result.ContentRange, offset)
+	}
+
+	if totalSize < 0 {
+		totalSize = offset + contentLength
+	}
+
+	return totalSize, nil
 }
 
 // GetSize returns the total size of the file.
