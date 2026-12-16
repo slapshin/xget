@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -15,6 +16,12 @@ import (
 // ErrRangeNotSatisfiable reports that a resume offset lies past the end of
 // the file, so staging cannot be resumed and must start again from 0.
 var ErrRangeNotSatisfiable = errors.New("requested range not satisfiable")
+
+// ErrPermanent marks a failure that another attempt cannot fix, such as a
+// 404, a 403 or an unknown alias: the transfer ends without further attempts
+// (docs/adr/0002). It is joined with the cause, so errors.As still reaches
+// the underlying error.
+var ErrPermanent = errors.New("permanent error")
 
 // Source represents a download source that can provide file content.
 type Source interface {
@@ -51,6 +58,32 @@ func NewSource(url string, aliases map[string]config.Alias, timeout time.Duratio
 	case strings.HasPrefix(url, "http://"), strings.HasPrefix(url, "https://"):
 		return NewHTTPSource(url, timeout), nil
 	default:
-		return nil, fmt.Errorf("unsupported URL scheme: %s", redact.URL(url))
+		return nil, fmt.Errorf("%w: unsupported URL scheme: %s", ErrPermanent, redact.URL(url))
 	}
+}
+
+// isPermanentStatus reports whether an HTTP status means another attempt
+// would get the same answer: every 4xx except 408 (request timeout), 416
+// (handled as ErrRangeNotSatisfiable) and 429 (too many requests). 5xx are
+// always worth another attempt.
+func isPermanentStatus(code int) bool {
+	if code < http.StatusBadRequest || code >= http.StatusInternalServerError {
+		return false
+	}
+
+	switch code {
+	case http.StatusRequestTimeout, http.StatusRequestedRangeNotSatisfiable, http.StatusTooManyRequests:
+		return false
+	default:
+		return true
+	}
+}
+
+// markPermanent joins ErrPermanent to err when status is permanent.
+func markPermanent(err error, status int) error {
+	if !isPermanentStatus(status) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", ErrPermanent, err)
 }

@@ -52,9 +52,10 @@ type Options struct {
 // .segments remain.
 // On error: .partial/.segments are kept so a later Run (from this or any source
 // with the same content hash) resumes, except after a checksum mismatch, which
-// discards them. A checksum mismatch or ctx cancellation ends the transfer at
-// once; every other error is retried up to AttemptLimit. Errors wrap
-// verified.ErrChecksumMismatch or ctx.Err() where applicable.
+// discards them. A checksum mismatch, a storage.ErrPermanent error or ctx
+// cancellation ends the transfer at once; every other error is retried up to
+// AttemptLimit. Errors wrap verified.ErrChecksumMismatch,
+// storage.ErrPermanent or ctx.Err() where applicable.
 func Run(ctx context.Context, req Request, opts Options, reporter output.Reporter) error {
 	attemptLimit := max(opts.AttemptLimit, 1)
 
@@ -76,6 +77,12 @@ func Run(ctx context.Context, req Request, opts Options, reporter output.Reporte
 		// another attempt would download everything again for the same result.
 		if errors.Is(err, verified.ErrChecksumMismatch) {
 			return err
+		}
+
+		// The source gave an answer another attempt would repeat (404, 403,
+		// unknown alias): staging is kept, but no attempt follows.
+		if errors.Is(err, storage.ErrPermanent) {
+			return fmt.Errorf("transferring %s from %s: %w", req.Dest, req.Origin, err)
 		}
 
 		if attempt == attemptLimit {
