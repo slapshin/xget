@@ -21,6 +21,37 @@ type S3Source struct {
 	key    string
 }
 
+// S3Bucket is the bucket an alias points at. It holds one client, shared by
+// every object opened through it.
+type S3Bucket struct {
+	client *s3.Client
+	bucket string
+	prefix string
+}
+
+// NewS3Bucket builds the client for alias.
+func NewS3Bucket(ctx context.Context, alias config.Alias) (*S3Bucket, error) {
+	client, err := createS3Client(ctx, alias)
+	if err != nil {
+		return nil, fmt.Errorf("creating S3 client: %w", err)
+	}
+
+	return &S3Bucket{
+		client: client,
+		bucket: alias.Bucket,
+		prefix: alias.Prefix,
+	}, nil
+}
+
+// Object returns the object stored under key, after the alias prefix.
+func (bucket *S3Bucket) Object(key string) *S3Source {
+	return &S3Source{
+		client: bucket.client,
+		bucket: bucket.bucket,
+		key:    bucket.prefix + key,
+	}
+}
+
 func newS3Source(url string, aliases map[string]config.Alias) (*S3Source, error) {
 	// Parse s3://alias/path format.
 	aliasName, key, err := parseS3URL(url)
@@ -33,41 +64,12 @@ func newS3Source(url string, aliases map[string]config.Alias) (*S3Source, error)
 		return nil, fmt.Errorf("alias %q not found", aliasName)
 	}
 
-	client, err := createS3Client(context.Background(), alias)
+	bucket, err := NewS3Bucket(context.Background(), alias)
 	if err != nil {
-		return nil, fmt.Errorf("creating S3 client: %w", err)
+		return nil, err
 	}
 
-	// Prepend prefix to key if configured.
-	fullKey := key
-	if alias.Prefix != "" {
-		fullKey = alias.Prefix + key
-	}
-
-	return &S3Source{
-		client: client,
-		bucket: alias.Bucket,
-		key:    fullKey,
-	}, nil
-}
-
-// NewS3SourceFromAlias creates an S3Source directly from an alias and key.
-func NewS3SourceFromAlias(ctx context.Context, alias config.Alias, key string) (*S3Source, error) {
-	client, err := createS3Client(ctx, alias)
-	if err != nil {
-		return nil, fmt.Errorf("creating S3 client: %w", err)
-	}
-
-	fullKey := key
-	if alias.Prefix != "" {
-		fullKey = alias.Prefix + key
-	}
-
-	return &S3Source{
-		client: client,
-		bucket: alias.Bucket,
-		key:    fullKey,
-	}, nil
+	return bucket.Object(key), nil
 }
 
 // parseS3URL parses s3://alias/path into alias name and path.

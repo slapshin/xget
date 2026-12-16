@@ -177,8 +177,21 @@ S3-based caching using SHA256 hash as the key:
 
 - `Has()`: Reports whether the content hash is present in the cache
 - `NewSource()`: Builds a `storage.Source` for the cached object
-- `Put()`: Uploads successfully downloaded file to cache
+- `Put()`: Uploads a verified file, skipping hashes the cache already holds
+- `Replace()`: Uploads unconditionally, to repair an object whose bytes do not match
+  its key (`docs/adr/0001`)
 - Deduplicates downloads across configurations by content hash
+
+`Cache` talks to its backing store only through the private `objectStore` interface
+(`Exists`, `Upload`, `Source` by key). `NewCache` wires `s3ObjectStore`, which builds one
+`storage.S3Bucket` (one S3 client) on first use and shares it (a failed build is retried);
+tests in `cache_test.go` build `Cache` from `fakeStore`, an in-memory store whose
+`memSource` supports ranges and, like S3, fails a missing object on read, not on open.
+
+`Put` and `Replace` run `verified.Check` on the file before uploading and refuse a
+mismatch: the cache is shared and keyed by content, so unverified bytes would poison
+every later fetch. A freshly committed file has a matching sidecar, so this is a stat,
+not a re-hash.
 
 The cache does **not** implement its own transfer loop. `Cache` only locates the
 object; `tryGetFromCache` (`src/downloader.go`) then runs it through the same
@@ -259,10 +272,11 @@ Tested:
 - `src/verified/` — `Check`/`Commit`: sidecar trust, stale size/mtime, `fullVerify`,
   mismatch, unwritable or symlinked sidecar, cancellation (`verified_test.go`)
 - `src/storage/http.go` — HTTP/1.1 enforcement and range requests (`http_test.go`)
+- `src/cache.go` — `Has`/`Put`/`Replace`/`NewSource` against the fake store, refusal to
+  upload unverified bytes, one S3 client per store and retry of a failed build (`cache_test.go`)
 
 **No tests exist for:**
 
-- `src/cache.go`
 - `src/storage/s3.go`
 
 When touching those files, consider adding tests.
