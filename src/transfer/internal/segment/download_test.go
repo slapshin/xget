@@ -84,9 +84,8 @@ func TestSegmentedDownload(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		NewState(int64(len(content)), 4),
 		partialPath,
-		4,
 		reporter,
 		"testfile",
 	)
@@ -132,6 +131,7 @@ func TestSegmentedDownloadResume(t *testing.T) {
 	// Pre-create partial file and state with segment 0 done.
 	state := NewState(int64(len(content)), 2)
 	state.Segments[0].Done = true
+	state.Segments[0].Written = state.Segments[0].Size()
 
 	// Write first half to the partial file.
 	f, err := os.Create(partialPath)
@@ -163,9 +163,8 @@ func TestSegmentedDownloadResume(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		state,
 		partialPath,
-		2,
 		reporter,
 		"testfile",
 	)
@@ -242,9 +241,8 @@ func TestSegmentedDownloadShortReadRecovers(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		NewState(int64(len(content)), 4),
 		partialPath,
-		4,
 		reporter,
 		"testfile",
 	)
@@ -312,9 +310,8 @@ func TestSegmentedDownloadExhaustsRetries(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		NewState(int64(len(content)), 4),
 		partialPath,
-		4,
 		reporter,
 		"testfile",
 	)
@@ -356,9 +353,8 @@ func TestSegmentedDownloadFailureUnblocksProgressWait(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		NewState(int64(len(content)), 4),
 		partialPath,
-		4,
 		reporter,
 		"testfile",
 	)
@@ -444,9 +440,8 @@ func TestSegmentedDownloadConnectionAbortRecovers(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		NewState(int64(len(content)), 4),
 		partialPath,
-		4,
 		reporter,
 		"testfile",
 	)
@@ -524,9 +519,8 @@ func TestSegmentedDownloadShortReadOneSegment(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		NewState(int64(len(content)), 4),
 		partialPath,
-		4,
 		reporter,
 		"testfile",
 	)
@@ -703,6 +697,7 @@ func TestSegmentedDownloadResumePartialSegment(t *testing.T) {
 	// Segment 0 fully done, segment 1 interrupted after 100 bytes.
 	state := NewState(int64(len(content)), 2)
 	state.Segments[0].Done = true
+	state.Segments[0].Written = state.Segments[0].Size()
 	state.Segments[1].Written = 100
 
 	prepareResumeFixture(t, partialPath, content, 600, state)
@@ -711,9 +706,8 @@ func TestSegmentedDownloadResumePartialSegment(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		state,
 		partialPath,
-		2,
 		reporter,
 		"testfile",
 	)
@@ -757,9 +751,8 @@ func TestSegmentedDownloadFullyWrittenSegmentSkipsRequest(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		state,
 		partialPath,
-		2,
 		reporter,
 		"testfile",
 	)
@@ -833,9 +826,8 @@ func TestSegmentedDownloadFailurePersistsWritten(t *testing.T) {
 
 	downloader := NewDownloader(
 		storage.NewHTTPSource(abortingServer.URL, 30*time.Second),
-		int64(len(content)),
+		NewState(int64(len(content)), 4),
 		partialPath,
-		4,
 		reporter,
 		"testfile",
 	)
@@ -868,9 +860,8 @@ func TestSegmentedDownloadFailurePersistsWritten(t *testing.T) {
 
 	resumeDownloader := NewDownloader(
 		storage.NewHTTPSource(goodServer.URL, 30*time.Second),
-		int64(len(content)),
+		state,
 		partialPath,
-		4,
 		resumeReporter,
 		"testfile",
 	)
@@ -884,45 +875,6 @@ func TestSegmentedDownloadFailurePersistsWritten(t *testing.T) {
 
 	assertPartialContent(t, partialPath, content)
 	assertNoSegmentRestart(t, rangeStarts(), state.Segments)
-}
-
-func TestSegmentedDownloadSanitizesCorruptWritten(t *testing.T) {
-	content := []byte(strings.Repeat("abcdefghij", 100)) // 1000 bytes, 2 segments of 500.
-
-	server := newTestServer(t, content)
-	defer server.Close()
-
-	source := storage.NewHTTPSource(server.URL, 30*time.Second)
-
-	dir := t.TempDir()
-	partialPath := filepath.Join(dir, "testfile.partial")
-
-	// Corrupt counters: negative on one segment, beyond size on the other.
-	state := NewState(int64(len(content)), 2)
-	state.Segments[0].Written = -5
-	state.Segments[1].Written = 600
-
-	prepareResumeFixture(t, partialPath, content, 0, state)
-
-	reporter := output.NewBarReporter(context.Background(), io.Discard)
-
-	downloader := NewDownloader(
-		source,
-		int64(len(content)),
-		partialPath,
-		2,
-		reporter,
-		"testfile",
-	)
-
-	err := downloader.Download(context.Background())
-	if err != nil {
-		t.Fatalf("Download: %v", err)
-	}
-
-	reporter.Wait()
-
-	assertPartialContent(t, partialPath, content)
 }
 
 func TestSegmentedDownloadTwoSegments(t *testing.T) {
@@ -940,9 +892,8 @@ func TestSegmentedDownloadTwoSegments(t *testing.T) {
 
 	downloader := NewDownloader(
 		source,
-		int64(len(content)),
+		NewState(int64(len(content)), 2),
 		partialPath,
-		2,
 		reporter,
 		"testfile",
 	)

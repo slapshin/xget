@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -206,20 +208,16 @@ func TestRunResumesSegmentedStaging(t *testing.T) {
 	}
 }
 
-func TestRunSingleStreamDiscardsSegmentedStaging(t *testing.T) {
+func TestRunSingleStreamKeepsSegmentedPrefix(t *testing.T) {
 	server := newRangeServer(t, content)
-	reporter, _ := newTestReporter(t)
+	reporter, logs := newTestReporter(t)
 	dest := filepath.Join(t.TempDir(), "file.bin")
 
-	// A pre-allocated segmented .partial: its size says nothing about progress.
-	writeTestFile(t, partialOf(dest), make([]byte, len(content)))
+	// Segment 0 done, segment 1 interrupted after 100 bytes, segment 2 done:
+	// only the first 600 bytes run without a gap from 0.
+	writeSegmentedStaging(t, dest, 4, 500, 100, 500, 0)
 
-	err := segment.SaveState(statesOf(dest), segment.NewState(int64(len(content)), 4))
-	if err != nil {
-		t.Fatalf("SaveState: %v", err)
-	}
-
-	err = transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)),
+	err := transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)),
 		testOptions(1), reporter)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -228,19 +226,21 @@ func TestRunSingleStreamDiscardsSegmentedStaging(t *testing.T) {
 	assertFileContent(t, dest, content)
 	assertNoStaging(t, dest)
 
-	if got := server.ranges(); len(got) != 1 || got[0] != "" {
-		t.Errorf("ranges requested = %q, want one request from offset 0", got)
+	if got := server.ranges(); len(got) != 1 || got[0] != "bytes=600-" {
+		t.Errorf("ranges requested = %q, want [\"bytes=600-\"]", got)
+	}
+
+	if !strings.Contains(logs.String(), "segmented(4) -> single stream, keeping 600 of 1100 bytes") {
+		t.Errorf("debug output %q does not report the conversion", logs.String())
 	}
 }
 
-// TestRunSegmentedRestartsSingleStreamPartial pins today's behaviour: a
-// segmented attempt does not reuse a single-stream .partial (see #20).
-func TestRunSegmentedRestartsSingleStreamPartial(t *testing.T) {
+func TestRunSegmentedSeedsFromSingleStreamPartial(t *testing.T) {
 	server := newRangeServer(t, content)
-	reporter, _ := newTestReporter(t)
+	reporter, logs := newTestReporter(t)
 	dest := filepath.Join(t.TempDir(), "file.bin")
 
-	writeTestFile(t, partialOf(dest), content[:len(content)/2])
+	writeTestFile(t, partialOf(dest), content[:1100])
 
 	err := transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)),
 		testOptions(4), reporter)
@@ -250,18 +250,116 @@ func TestRunSegmentedRestartsSingleStreamPartial(t *testing.T) {
 
 	assertFileContent(t, dest, content)
 	assertNoStaging(t, dest)
+	assertRanges(t, server.ranges(), "bytes=1100-1499", "bytes=1500-1999")
 
-	restarted := false
+	if !strings.Contains(logs.String(), "single stream -> segmented(4), keeping 1100 of 1100 bytes") {
+		t.Errorf("debug output %q does not report the conversion", logs.String())
+	}
+}
 
-	for _, requested := range server.ranges() {
-		if strings.HasPrefix(requested, "bytes=0-") {
-			restarted = true
-		}
+func TestRunSegmentedResplitsOnSegmentCountChange(t *testing.T) {
+	server := newRangeServer(t, content)
+	reporter, logs := newTestReporter(t)
+	dest := filepath.Join(t.TempDir(), "file.bin")
+
+	// Covered: [0,600) and [1000,1500). Two new segments keep 600 and 500.
+	writeSegmentedStaging(t, dest, 4, 500, 100, 500, 0)
+
+	err := transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)),
+		testOptions(2), reporter)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 
-	if !restarted {
-		t.Errorf("ranges requested = %q, want the first segment from byte 0", server.ranges())
+	assertFileContent(t, dest, content)
+	assertNoStaging(t, dest)
+	assertRanges(t, server.ranges(), "bytes=600-999", "bytes=1500-1999")
+
+	if !strings.Contains(logs.String(), "segmented(4) -> segmented(2), keeping 1100 of 1100 bytes") {
+		t.Errorf("debug output %q does not report the conversion", logs.String())
 	}
+}
+
+func TestRunSegmentedDiscardsUntrustedStaging(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(t *testing.T, dest string)
+	}{
+		{
+			name: "state for another size",
+			prepare: func(t *testing.T, dest string) {
+				t.Helper()
+				writeTestFile(t, partialOf(dest), content)
+
+				state := segment.NewState(int64(len(content))+1, 4)
+				state.Segments[0].Done = true
+
+				err := segment.SaveState(statesOf(dest), state)
+				if err != nil {
+					t.Fatalf("SaveState: %v", err)
+				}
+			},
+		},
+		{
+			name: "unparseable state",
+			prepare: func(t *testing.T, dest string) {
+				t.Helper()
+				writeTestFile(t, partialOf(dest), content)
+				writeTestFile(t, statesOf(dest), []byte("{not json"))
+			},
+		},
+		{
+			name: "single-stream partial longer than the file",
+			prepare: func(t *testing.T, dest string) {
+				t.Helper()
+				writeTestFile(t, partialOf(dest), append(append([]byte(nil), content...), "garbage"...))
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := newRangeServer(t, content)
+			reporter, _ := newTestReporter(t)
+			dest := filepath.Join(t.TempDir(), "file.bin")
+
+			test.prepare(t, dest)
+
+			err := transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)),
+				testOptions(4), reporter)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			assertFileContent(t, dest, content)
+			assertNoStaging(t, dest)
+			assertRanges(t, server.ranges(), "bytes=0-499", "bytes=500-999", "bytes=1000-1499", "bytes=1500-1999")
+		})
+	}
+}
+
+func TestRunSegmentedIgnoresOrphanState(t *testing.T) {
+	server := newRangeServer(t, content)
+	reporter, _ := newTestReporter(t)
+	dest := filepath.Join(t.TempDir(), "file.bin")
+
+	// .segments claims everything, but .partial is gone.
+	writeSegmentedStaging(t, dest, 4, 500, 500, 500, 500)
+
+	err := os.Remove(partialOf(dest))
+	if err != nil {
+		t.Fatalf("removing partial: %v", err)
+	}
+
+	err = transfer.Run(context.Background(), newRequest(server.URL, dest, hashOf(content)),
+		testOptions(4), reporter)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	assertFileContent(t, dest, content)
+	assertNoStaging(t, dest)
+	assertRanges(t, server.ranges(), "bytes=0-499", "bytes=500-999", "bytes=1000-1499", "bytes=1500-1999")
 }
 
 func TestRunRetriesFailedAttempts(t *testing.T) {
@@ -665,5 +763,44 @@ func writeTestFile(t *testing.T, path string, data []byte) {
 	err := os.WriteFile(path, data, 0o600)
 	if err != nil {
 		t.Fatalf("writing %s: %v", path, err)
+	}
+}
+
+// writeSegmentedStaging leaves the staging of an interrupted segmented transfer:
+// a pre-allocated .partial holding the written bytes of each of count segments,
+// and its state. A count equal to the segment size marks it done.
+func writeSegmentedStaging(t *testing.T, dest string, count int, written ...int64) {
+	t.Helper()
+
+	state := segment.NewState(int64(len(content)), count)
+	partial := make([]byte, len(content))
+
+	for i, bytesWritten := range written {
+		seg := &state.Segments[i]
+		seg.Written = bytesWritten
+		seg.Done = bytesWritten == seg.Size()
+		copy(partial[seg.Start:seg.Start+bytesWritten], content[seg.Start:seg.Start+bytesWritten])
+	}
+
+	writeTestFile(t, partialOf(dest), partial)
+
+	err := segment.SaveState(statesOf(dest), state)
+	if err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+}
+
+// assertRanges compares the Range headers a server saw, in any order.
+func assertRanges(t *testing.T, got []string, want ...string) {
+	t.Helper()
+
+	sortedGot := append([]string(nil), got...)
+	sort.Strings(sortedGot)
+
+	sortedWant := append([]string(nil), want...)
+	sort.Strings(sortedWant)
+
+	if !reflect.DeepEqual(sortedGot, sortedWant) {
+		t.Errorf("ranges requested = %q, want %q", got, want)
 	}
 }

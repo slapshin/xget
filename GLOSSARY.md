@@ -38,10 +38,12 @@ ranges within an attempt.
 _Avoid_: chunk, part, range
 
 **Staging**:
-The pair of files an attempt writes before its bytes verify: `<dest>.partial`
-and, for a segmented attempt, its `.segments` progress file. Staging outlives
-a failed attempt or transfer, so the next one (from any source, since all
-deliver the same bytes) resumes from it. A checksum mismatch discards it.
+The files an attempt writes before its bytes verify: `<dest>.partial` and, for
+a segmented attempt, its `.segments` progress file, which together record
+which byte ranges are already covered. Staging outlives a failed attempt or
+transfer, and the next one (from any source, since all deliver the same bytes)
+resumes from the covered ranges it can use, whatever strategy or segment count
+wrote them (ADR 0003). A checksum mismatch discards it.
 _Avoid_: temp file, partial (alone)
 
 **Segment resume**:
