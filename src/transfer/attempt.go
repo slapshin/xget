@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -128,7 +129,14 @@ func downloadSingleStream(
 
 	reporter.Debugf("source for %s: %s (single stream, offset %d)", req.Dest, req.Origin, offset)
 
-	return copyToStaging(ctx, source, destFile, offset, req.Label, reporter)
+	err = copyToStaging(ctx, source, destFile, offset, req.Label, reporter)
+	if errors.Is(err, storage.ErrRangeNotSatisfiable) {
+		// Staging runs past the end of the file: the next attempt starts from 0.
+		destFile.Close()
+		stage.discard()
+	}
+
+	return err
 }
 
 // copyToStaging streams the source from offset onto the end of destFile.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -183,5 +184,194 @@ func TestDownloadRange(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, testCase.want)
 			}
 		})
+	}
+}
+
+func TestDownload(t *testing.T) {
+	content := []byte("0123456789abcdefghij")
+	size := int64(len(content))
+
+	serveFull := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content)
+	}
+
+	tests := []struct {
+		name      string
+		handler   http.HandlerFunc
+		offset    int64
+		want      string
+		wantTotal int64
+		wantErr   error
+		wantAnErr bool
+	}{
+		{
+			name:      "fresh download",
+			handler:   serveFull,
+			offset:    0,
+			want:      string(content),
+			wantTotal: size,
+		},
+		{
+			name: "server honors range with 206",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "file.bin", time.Time{}, bytes.NewReader(content))
+			},
+			offset:    5,
+			want:      string(content[5:]),
+			wantTotal: size,
+		},
+		{
+			name:      "server ignores range with 200 full body",
+			handler:   serveFull,
+			offset:    5,
+			want:      string(content[5:]),
+			wantTotal: size,
+		},
+		{
+			name: "200 body shorter than offset",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(content[:3])
+			},
+			offset:    5,
+			wantAnErr: true,
+		},
+		{
+			name: "206 starting elsewhere than offset",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Range", "bytes 0-19/20")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(content)
+			},
+			offset:    5,
+			wantAnErr: true,
+		},
+		{
+			name: "206 with unknown total starting elsewhere",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Range", "bytes 0-19/*")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(content)
+			},
+			offset:    5,
+			wantAnErr: true,
+		},
+		{
+			name: "206 with unknown total",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Range", "bytes 5-19/*")
+				w.Header().Set("Content-Length", "15")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(content[5:])
+			},
+			offset:    5,
+			want:      string(content[5:]),
+			wantTotal: size,
+		},
+		{
+			name: "206 without content-range",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "15")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(content[5:])
+			},
+			offset:    5,
+			want:      string(content[5:]),
+			wantTotal: size,
+		},
+		{
+			name: "416 at the end returns an empty body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "file.bin", time.Time{}, bytes.NewReader(content))
+			},
+			offset:    size,
+			want:      "",
+			wantTotal: size,
+		},
+		{
+			name: "416 past the end",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "file.bin", time.Time{}, bytes.NewReader(content))
+			},
+			offset:  size + 5,
+			wantErr: ErrRangeNotSatisfiable,
+		},
+		{
+			name: "416 without content-range",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			},
+			offset:  size,
+			wantErr: ErrRangeNotSatisfiable,
+		},
+		{
+			name: "unexpected status code",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			},
+			offset:    5,
+			wantAnErr: true,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			server := httptest.NewServer(testCase.handler)
+			defer server.Close()
+
+			source := NewHTTPSource(server.URL, 5*time.Second)
+
+			reader, total, err := source.Download(context.Background(), testCase.offset)
+			assertDownload(t, reader, total, err, downloadWant{
+				body:    testCase.want,
+				total:   testCase.wantTotal,
+				err:     testCase.wantErr,
+				anError: testCase.wantAnErr,
+			})
+		})
+	}
+}
+
+type downloadWant struct {
+	body    string
+	total   int64
+	err     error
+	anError bool
+}
+
+func assertDownload(t *testing.T, reader io.ReadCloser, total int64, err error, want downloadWant) {
+	t.Helper()
+
+	if want.err != nil || want.anError {
+		if err == nil {
+			reader.Close()
+			t.Fatal("expected error, got nil")
+		}
+
+		if want.err != nil && !errors.Is(err, want.err) {
+			t.Fatalf("got error %v, want %v", err, want.err)
+		}
+
+		return
+	}
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	defer reader.Close()
+
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("reading body: %v", err)
+	}
+
+	if string(got) != want.body {
+		t.Fatalf("got body %q, want %q", got, want.body)
+	}
+
+	if total != want.total {
+		t.Fatalf("got total %d, want %d", total, want.total)
 	}
 }

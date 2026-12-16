@@ -84,6 +84,10 @@ Unset `${VAR}` references are left as the literal `${VAR}` text (not emptied) â€
 The `Source` interface abstracts download sources:
 
 - **HTTPSource**: Downloads from HTTP/HTTPS URLs with Range request support.
+  `Download(offset)` and `DownloadRange` always return bytes starting at the
+  requested offset (contract on `Source.Download`): Cloudflare answers a Range
+  request on a cold cache miss with 200 and the full body, so the prefix is
+  skipped; a 206 starting elsewhere fails the attempt.
   Deliberately HTTP/1.1-only (like `curl --http1.1`): Cloudflare R2 resets
   multiplexed HTTP/2 streams under concurrent range load. Do not re-enable
   HTTP/2 or remove the `TLSClientConfig.NextProtos = ["http/1.1"]` scrub â€”
@@ -149,9 +153,14 @@ resumes** inside one attempt (`downloadSegment`; 2 resumes, 1s doubling up to 30
 continue a failed segment from its last written byte. A checksum mismatch or ctx
 cancellation ends the transfer without further attempts (`docs/adr/0001`).
 
-Known resume gaps, kept on purpose and pinned by tests: switching between segmented
-and single stream, or changing `segments_per_file`, restarts from 0 (#20); a 200 reply
-to a resume Range request is appended to `.partial` (#19).
+Known resume gap, kept on purpose and pinned by tests: switching between segmented
+and single stream, or changing `segments_per_file`, restarts from 0 (#20).
+
+A resume range at or past the end of the file (416, or S3 `InvalidRange`) wraps
+`storage.ErrRangeNotSatisfiable`: single stream then discards staging and the next
+attempt restarts from 0. A 416 whose `Content-Range: bytes */N` equals the offset means
+`.partial` is already complete, so `Download` returns an empty body and commit verifies it. This
+is the one failed cache transfer that does not leave staging for the origin.
 
 ### Output Layer (`src/output/`)
 

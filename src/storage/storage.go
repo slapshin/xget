@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -11,10 +12,20 @@ import (
 	"xget/src/redact"
 )
 
+// ErrRangeNotSatisfiable reports that a resume offset lies past the end of
+// the file, so staging cannot be resumed and must start again from 0.
+var ErrRangeNotSatisfiable = errors.New("requested range not satisfiable")
+
 // Source represents a download source that can provide file content.
 type Source interface {
 	// Download retrieves the file content starting from the given offset.
 	// Returns the reader, total file size, and any error.
+	//
+	// The body starts exactly at offset whatever the server does with the
+	// Range request: a full 200 reply (Cloudflare on a cold cache miss) has
+	// its prefix skipped, and a 206 starting elsewhere is an error. An offset
+	// equal to the file size yields an empty body; one past it, or a 416 the
+	// source cannot place, wraps ErrRangeNotSatisfiable.
 	Download(ctx context.Context, offset int64) (io.ReadCloser, int64, error)
 
 	// GetSize returns the total size of the file.
