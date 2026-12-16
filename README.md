@@ -353,6 +353,9 @@ The S3-based cache uses SHA256 hash as the key for content-addressable storage:
 - Prevents redundant downloads across different configurations
 - Deduplicates files with identical content
 - Transparently handles cache misses by falling back to source
+- A cache transfer that fails partway hands its partial file to the source, which resumes from it
+- A cache object whose content does not match its hash is reported, downloaded from source instead, and replaced
+- Only files that verify against their hash are ever uploaded
 
 ## Examples
 

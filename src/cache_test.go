@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	"xget/src/config"
 	"xget/src/storage"
@@ -289,6 +290,11 @@ func assertError(t *testing.T, err, want error, wantAny bool) {
 // fakeStore is an in-memory objectStore.
 type fakeStore struct {
 	existsErr error
+	// failAt, when positive, makes every source stop with errSourceBroken
+	// on reaching that byte offset.
+	failAt int64
+	// onSource, when set, runs each time a source is opened.
+	onSource func()
 
 	mu      sync.Mutex
 	objects map[string][]byte
@@ -335,9 +341,13 @@ func (store *fakeStore) Upload(_ context.Context, key string, body io.Reader) er
 
 // Source never fails, like the S3 store: a missing object fails when read.
 func (store *fakeStore) Source(_ context.Context, key string) (storage.Source, error) {
+	if store.onSource != nil {
+		store.onSource()
+	}
+
 	data, ok := store.object(key)
 
-	return &memSource{data: data, missing: !ok}, nil
+	return &memSource{data: data, missing: !ok, failAt: store.failAt}, nil
 }
 
 func (store *fakeStore) object(key string) ([]byte, bool) {
@@ -356,13 +366,38 @@ func (store *fakeStore) uploadCount() int {
 	return store.uploads
 }
 
-// errNoSuchObject is what memSource reports for a missing object.
-var errNoSuchObject = errors.New("no such object")
+var (
+	// errNoSuchObject is what memSource reports for a missing object.
+	errNoSuchObject = errors.New("no such object")
+	// errSourceBroken is what memSource reports on reaching failAt.
+	errSourceBroken = errors.New("connection reset")
+)
 
 // memSource serves bytes from memory and supports ranges, like an S3 object.
 type memSource struct {
 	data    []byte
 	missing bool
+	// failAt, when positive, ends every read at that offset with errSourceBroken.
+	failAt int64
+}
+
+// read returns a reader over data[start:end], cut short at failAt.
+func (source *memSource) read(start, end int64) io.ReadCloser {
+	breaks := source.failAt > 0
+	if breaks {
+		breaks = end > source.failAt
+	}
+
+	if !breaks {
+		return io.NopCloser(bytes.NewReader(source.data[start:end]))
+	}
+
+	cut := max(start, source.failAt)
+
+	return io.NopCloser(io.MultiReader(
+		bytes.NewReader(source.data[start:cut]),
+		iotest.ErrReader(errSourceBroken),
+	))
 }
 
 func (source *memSource) Download(_ context.Context, offset int64) (io.ReadCloser, int64, error) {
@@ -374,7 +409,7 @@ func (source *memSource) Download(_ context.Context, offset int64) (io.ReadClose
 		return nil, 0, fmt.Errorf("offset %d beyond %d bytes", offset, len(source.data))
 	}
 
-	return io.NopCloser(bytes.NewReader(source.data[offset:])), int64(len(source.data)), nil
+	return source.read(offset, int64(len(source.data))), int64(len(source.data)), nil
 }
 
 func (source *memSource) GetSize(_ context.Context) (int64, error) {
@@ -394,7 +429,7 @@ func (source *memSource) DownloadRange(_ context.Context, start, end int64) (io.
 		return nil, fmt.Errorf("range %d-%d outside %d bytes", start, end, len(source.data))
 	}
 
-	return io.NopCloser(bytes.NewReader(source.data[start : end+1])), nil
+	return source.read(start, end+1), nil
 }
 
 func (source *memSource) AcceptsRanges(_ context.Context) (bool, error) {
