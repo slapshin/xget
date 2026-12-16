@@ -234,11 +234,11 @@ func TestLoadStateNotFound(t *testing.T) {
 	}
 }
 
-func TestStatePath(t *testing.T) {
-	got := StatePath("/tmp/file.partial")
+func TestStateFilePath(t *testing.T) {
+	got := stateFilePath("/tmp/file.partial")
 	want := "/tmp/file.partial.segments"
 
 	if got != want {
-		t.Errorf("StatePath = %q, want %q", got, want)
+		t.Errorf("stateFilePath = %q, want %q", got, want)
 	}
 }

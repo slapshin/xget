@@ -60,7 +60,7 @@ func NewDownloader(
 
 // Download executes the segmented download.
 func (downloader *Downloader) Download(ctx context.Context) error {
-	statePath := StatePath(downloader.partialPath)
+	statePath := stateFilePath(downloader.partialPath)
 
 	state, err := downloader.loadOrCreateState(statePath)
 	if err != nil {

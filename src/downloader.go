@@ -2,20 +2,14 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 	"sync"
-	"time"
 
-	"xget/src/backoff"
 	"xget/src/config"
 	"xget/src/output"
 	"xget/src/redact"
-	"xget/src/segment"
 	"xget/src/storage"
+	"xget/src/transfer"
 	"xget/src/verified"
 )
 
@@ -28,26 +22,6 @@ type DownloadResult struct {
 // cacheLabelPrefix marks progress and debug output for transfers served by the
 // cache rather than by the origin URL.
 const cacheLabelPrefix = "[cache] "
-
-// maxRetryDelay caps the exponential backoff between transfer attempts.
-const maxRetryDelay = 5 * time.Minute
-
-// transferJob describes a single source-to-destination transfer. The source is
-// built lazily so every retry attempt starts from a fresh one.
-type transferJob struct {
-	newSource func(ctx context.Context) (storage.Source, error)
-	dest      string
-	sha256    string
-	// label prefixes progress bars and debug lines for this transfer.
-	label string
-	// origin is a redacted, human-readable description of where bytes come from.
-	origin string
-}
-
-// partialPath returns the path bytes are written to until the checksum matches.
-func (job transferJob) partialPath() string {
-	return job.dest + ".partial"
-}
 
 // Downloader manages parallel file downloads.
 type Downloader struct {
@@ -151,17 +125,17 @@ func (downloader *Downloader) downloadFile(ctx context.Context, file config.File
 }
 
 func (downloader *Downloader) downloadFromSource(ctx context.Context, file config.FileEntry) error {
-	job := transferJob{
-		dest:   file.Dest,
-		sha256: file.SHA256,
-		label:  file.Dest,
-		origin: redact.URL(file.URL),
-		newSource: func(_ context.Context) (storage.Source, error) {
+	req := transfer.Request{
+		Dest:   file.Dest,
+		SHA256: file.SHA256,
+		Label:  file.Dest,
+		Origin: redact.URL(file.URL),
+		NewSource: func(_ context.Context) (storage.Source, error) {
 			return storage.NewSource(file.URL, downloader.cfg.Aliases, downloader.cfg.Settings.Timeout)
 		},
 	}
 
-	return downloader.transferWithRetry(ctx, job)
+	return transfer.Run(ctx, req, downloader.transferOptions(), downloader.reporter)
 }
 
 // tryGetFromCache downloads the file from the cache when the content hash is
@@ -187,20 +161,20 @@ func (downloader *Downloader) tryGetFromCache(ctx context.Context, file config.F
 
 	downloader.reporter.Debugf("cache hit for %s (sha256 %s)", file.Dest, file.SHA256)
 
-	job := transferJob{
-		dest:   file.Dest,
-		sha256: file.SHA256,
-		label:  cacheLabelPrefix + file.Dest,
-		origin: "cache",
-		newSource: func(sourceCtx context.Context) (storage.Source, error) {
+	req := transfer.Request{
+		Dest:   file.Dest,
+		SHA256: file.SHA256,
+		Label:  cacheLabelPrefix + file.Dest,
+		Origin: "cache",
+		NewSource: func(sourceCtx context.Context) (storage.Source, error) {
 			return downloader.cache.NewSource(sourceCtx, file.SHA256)
 		},
 	}
 
-	// A failed cache transfer falls back to the origin. Any .partial and
-	// .segments files it leaves behind stay valid for that fallback: the cache
-	// key is the content hash, so both sources deliver identical bytes.
-	err = downloader.transferWithRetry(ctx, job)
+	// A failed cache transfer falls back to the origin, which resumes from
+	// whatever staging the cache transfer left: the cache key is the content
+	// hash, so both sources deliver identical bytes.
+	err = transfer.Run(ctx, req, downloader.transferOptions(), downloader.reporter)
 	if err != nil {
 		downloader.reporter.Errorf("cache download for %s: %v", file.Dest, err)
 
@@ -238,217 +212,19 @@ func (downloader *Downloader) checkExistingFile(ctx context.Context, file config
 	return outcome.Verified(), nil
 }
 
-// transferWithRetry runs the transfer up to settings.retries attempts in total
-// (the first try counts as one), backing off exponentially between attempts.
-//
-// The source is rebuilt on every attempt so that state cached by a source (such
-// as a failed range-support probe) cannot poison later attempts.
-func (downloader *Downloader) transferWithRetry(ctx context.Context, job transferJob) error {
-	var lastErr error
+// transferOptions maps settings onto the options of one transfer.
+func (downloader *Downloader) transferOptions() transfer.Options {
+	settings := downloader.cfg.Settings
 
-	for attempt := 1; attempt <= downloader.cfg.Settings.Retries; attempt++ {
-		err := downloader.transfer(ctx, job)
-		if err == nil {
-			return nil
-		}
-
-		lastErr = err
-
-		if ctx.Err() != nil {
-			return fmt.Errorf("transferring %s: %w", job.dest, ctx.Err())
-		}
-
-		if attempt < downloader.cfg.Settings.Retries {
-			delay := backoff.Delay(downloader.cfg.Settings.RetryDelay, attempt, maxRetryDelay)
-			downloader.reporter.Errorf("attempt %d/%d for %s from %s: %v, retrying in %s...",
-				attempt, downloader.cfg.Settings.Retries, job.dest, job.origin, err, delay)
-
-			sleepErr := backoff.Sleep(ctx, delay)
-			if sleepErr != nil {
-				return fmt.Errorf("transferring %s after %w: %w", job.dest, lastErr, sleepErr)
-			}
-		}
+	segments := settings.SegmentsPerFile
+	if settings.IsSingleStream() {
+		segments = 1
 	}
 
-	return fmt.Errorf("all %d attempts: %w", downloader.cfg.Settings.Retries, lastErr)
-}
-
-func (downloader *Downloader) transfer(ctx context.Context, job transferJob) error {
-	source, err := job.newSource(ctx)
-	if err != nil {
-		return fmt.Errorf("creating source: %w", err)
+	return transfer.Options{
+		AttemptLimit:   settings.Retries,
+		RetryDelay:     settings.RetryDelay,
+		Segments:       segments,
+		SegmentMinSize: settings.SegmentMinSize,
 	}
-
-	err = os.MkdirAll(filepath.Dir(job.dest), 0o755)
-	if err != nil {
-		return fmt.Errorf("creating destination directory: %w", err)
-	}
-
-	partialPath := job.partialPath()
-
-	// Try segmented download first.
-	segmented, err := downloader.trySegmentedDownload(ctx, source, job, partialPath)
-	if err != nil {
-		return err
-	}
-
-	if !segmented {
-		err = downloader.singleStreamDownload(ctx, source, job, partialPath)
-		if err != nil {
-			return err
-		}
-	}
-
-	err = verified.Commit(ctx, partialPath, job.dest, job.sha256)
-	if errors.Is(err, verified.ErrChecksumMismatch) {
-		// Commit already removed .partial; its segment state is useless too.
-		os.Remove(segment.StatePath(partialPath))
-	}
-
-	if err != nil {
-		return err
-	}
-
-	// Clean up segment state file after successful finalization.
-	if segmented {
-		os.Remove(segment.StatePath(partialPath))
-	}
-
-	return nil
-}
-
-func (downloader *Downloader) trySegmentedDownload(
-	ctx context.Context,
-	source storage.Source,
-	job transferJob,
-	partialPath string,
-) (bool, error) {
-	if downloader.cfg.Settings.IsSingleStream() {
-		return false, nil
-	}
-
-	segmentsPerFile := downloader.cfg.Settings.SegmentsPerFile
-	if segmentsPerFile <= 1 {
-		return false, nil
-	}
-
-	rangeSource, ok := source.(storage.RangeSource)
-	if !ok {
-		return false, nil
-	}
-
-	totalSize, err := rangeSource.GetSize(ctx)
-	if err != nil || totalSize <= 0 {
-		return false, nil //nolint:nilerr // fall back to single stream on size probe errors.
-	}
-
-	if totalSize < downloader.cfg.Settings.SegmentMinSize {
-		return false, nil
-	}
-
-	acceptsRanges, err := rangeSource.AcceptsRanges(ctx)
-	if err != nil || !acceptsRanges {
-		return false, nil //nolint:nilerr // fall back to single stream when ranges unsupported.
-	}
-
-	downloader.reporter.Debugf("source for %s: %s (segmented, %d segments, %d bytes)",
-		job.dest, job.origin, segmentsPerFile, totalSize)
-
-	segDownloader := segment.NewDownloader(
-		rangeSource,
-		totalSize,
-		partialPath,
-		segmentsPerFile,
-		downloader.reporter,
-		job.label,
-	)
-
-	err = segDownloader.Download(ctx)
-	if err != nil {
-		return true, fmt.Errorf("segmented download: %w", err)
-	}
-
-	return true, nil
-}
-
-func (downloader *Downloader) singleStreamDownload(
-	ctx context.Context,
-	source storage.Source,
-	job transferJob,
-	partialPath string,
-) error {
-	// If a segment state file exists, the partial file was pre-allocated by a
-	// segmented download and its size does not reflect sequential progress.
-	// Remove both to start a clean single-stream download.
-	statePath := segment.StatePath(partialPath)
-
-	if _, statErr := os.Stat(statePath); statErr == nil {
-		os.Remove(partialPath)
-		os.Remove(statePath)
-	}
-
-	destFile, offset, err := openPartialFile(partialPath)
-	if err != nil {
-		return fmt.Errorf("creating destination file: %w", err)
-	}
-
-	defer destFile.Close()
-
-	downloader.reporter.Debugf("source for %s: %s (single stream, offset %d)",
-		job.dest, job.origin, offset)
-
-	return downloader.performDownload(ctx, source, destFile, job, offset)
-}
-
-func openPartialFile(path string) (*os.File, int64, error) {
-	info, statErr := os.Stat(path)
-
-	if statErr == nil && info.Size() > 0 {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
-		if err == nil {
-			return f, info.Size(), nil
-		}
-	}
-
-	f, err := os.Create(path)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	return f, 0, nil
-}
-
-func (downloader *Downloader) performDownload(
-	ctx context.Context,
-	source storage.Source,
-	destFile *os.File,
-	job transferJob,
-	offset int64,
-) error {
-	reader, totalSize, err := source.Download(ctx, offset)
-	if err != nil {
-		return fmt.Errorf("downloading: %w", err)
-	}
-
-	defer reader.Close()
-
-	tracker := downloader.reporter.NewTracker(totalSize, job.label)
-	defer tracker.Abort()
-
-	if offset > 0 {
-		tracker.SetCurrent(offset)
-	}
-
-	_, err = io.Copy(io.MultiWriter(destFile, tracker), reader)
-	if err != nil {
-		return fmt.Errorf("writing file: %w", err)
-	}
-
-	tracker.Finish()
-
-	if err := destFile.Close(); err != nil {
-		return fmt.Errorf("closing file: %w", err)
-	}
-
-	return nil
 }

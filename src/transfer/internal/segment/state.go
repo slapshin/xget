@@ -108,7 +108,21 @@ func SaveState(path string, state *State) error {
 	return nil
 }
 
-// StatePath returns the segment state file path for a given partial file path.
-func StatePath(partialPath string) string {
+// stateFilePath returns the segment state file path for a given partial file path.
+func stateFilePath(partialPath string) string {
 	return filepath.Clean(partialPath) + ".segments"
+}
+
+// HasState reports whether a segment state file exists next to partialPath,
+// meaning the partial file was pre-allocated by a segmented download.
+func HasState(partialPath string) bool {
+	_, err := os.Stat(stateFilePath(partialPath))
+
+	return err == nil
+}
+
+// RemoveState deletes the segment state file next to partialPath, ignoring a
+// missing one.
+func RemoveState(partialPath string) {
+	os.Remove(stateFilePath(partialPath))
 }

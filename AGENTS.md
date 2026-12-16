@@ -23,7 +23,7 @@ make build
 make test
 
 # Run a single test
-go test -race -run TestName ./src/segment
+go test -race -run TestName ./src/transfer
 
 # Run linter (golangci-lint, 5m timeout)
 make lint
@@ -102,31 +102,50 @@ The `Source` interface abstracts download sources:
 
 ### Download Manager (`src/downloader.go`)
 
-Core download orchestration:
+Runs the **fetches** of a run (worker pool, a semaphore sized by `settings.parallel`).
+Each fetch:
 
-1. Check if destination file exists with correct hash (skip if valid) — trusts the
-   `.xget` sidecar instead of re-hashing when size and mtime are unchanged
-2. Attempt cache retrieval (if cache enabled)
-3. Download from source with retry logic
-4. Verify SHA256 checksum
-5. Upload to cache on successful download
+1. `verified.Check` — skip when dest already holds the content (trusts the `.xget`
+   sidecar when size and mtime are unchanged)
+2. `transfer.Run` from the cache (if enabled and the hash is present)
+3. otherwise `transfer.Run` from the origin
+4. upload to the cache after an origin transfer
 
-Worker pool pattern using semaphore channel limits concurrent downloads.
+`transferOptions` maps `config.Settings` onto `transfer.Options`; `downloader.go` never
+touches `.partial`, `.segments` or the `segment` package.
 
-### Segmented Download (`src/segment/`)
+### Transfer (`src/transfer/`)
 
-Splits a single large file into N byte-range segments downloaded in parallel
-(controlled by `settings.segments_per_file` and `settings.segment_min_size`;
-disabled entirely by `settings.single_stream: true`):
+`transfer.Run(ctx, Request, Options, reporter)` moves one entry's bytes from one source,
+all attempts included, and commits them through `verified.Commit`. On success no staging
+remains; on error staging is kept for the next run or source, except after a checksum
+mismatch.
 
-- **download.go**: `NewDownloader(...)` / `Download()` — orchestrates per-segment range requests; invoked from `src/downloader.go`.
-- **state.go**: persistent resume state in a `.segments` file alongside `.partial` (`StatePath()`, `LoadState()`, `SaveState()`); tracks per-segment byte progress (`Written`, saved on a 1s throttle during transfer plus a final flush) so interrupted downloads resume mid-segment, not just at completed-segment boundaries.
+- **transfer.go**: `Request`, `Options` and the attempt loop. `Request.NewSource` is called
+  once per attempt, so state cached by a source never carries over.
+- **attempt.go**: one attempt — the strategy choice (segmented only when `Segments > 1`,
+  the source is a `RangeSource`, the size probe succeeds and reaches `SegmentMinSize`, and
+  `AcceptsRanges`; any probe failure falls back to single stream) and the single-stream
+  copy.
+- **staging.go**: the private `staging` helper owns the `.partial` + `.segments` pair:
+  single stream discards a segmented leftover and restarts from 0; commit discards both on
+  a mismatch and removes `.segments` on success.
+- **internal/segment/**: splits one file into N byte ranges downloaded in parallel
+  (`NewDownloader(...).Download`). `state.go` persists per-segment progress (`Written`,
+  saved on a 1s throttle plus a final flush) in `.partial.segments` so an interrupted
+  attempt resumes mid-segment; `HasState`/`RemoveState` are the only way staging reaches
+  that file.
 
 Retries happen at two levels, both with capped exponential backoff from `src/backoff/`:
-**attempts** of a whole transfer (`transferWithRetry`; `settings.retries` is the attempt
+**attempts** of a whole transfer (`transfer.Run`; `settings.retries` is the attempt
 limit, first try included; `retry_delay` doubles per attempt up to 5m) and **segment
 resumes** inside one attempt (`downloadSegment`; 2 resumes, 1s doubling up to 30s), which
-continue a failed segment from its last written byte.
+continue a failed segment from its last written byte. A checksum mismatch or ctx
+cancellation ends the transfer without further attempts (`docs/adr/0001`).
+
+Known resume gaps, kept on purpose and pinned by tests: switching between segmented
+and single stream, or changing `segments_per_file`, restarts from 0 (#20); a 200 reply
+to a resume Range request is appended to `.partial` (#19).
 
 ### Output Layer (`src/output/`)
 
@@ -163,7 +182,7 @@ S3-based caching using SHA256 hash as the key:
 
 The cache does **not** implement its own transfer loop. `Cache` only locates the
 object; `tryGetFromCache` (`src/downloader.go`) then runs it through the same
-`transferJob` pipeline as an origin download, so cache hits get segmented parallel
+`transfer.Run` as an origin download, so cache hits get segmented parallel
 ranges, `.partial`/`.segments` resume and the configured retries. Cache transfers
 are labelled with `cacheLabelPrefix` (`[cache] `) in progress and debug output.
 
@@ -179,11 +198,13 @@ of the same entry produce identical bytes — so a failed cache attempt can leav
 
 ### Partial Download Support
 
-Files download to `.partial` suffix during transfer:
+Bytes land in **staging** (`GLOSSARY.md`) — `<dest>.partial`, plus `.partial.segments`
+for segmented attempts — owned by `src/transfer/staging.go`:
 
-- Existing partial files are resumed using Range requests
-- Only renamed to final destination after successful checksum verification
-- Failed downloads leave partial file for next retry
+- Existing staging is resumed using Range requests
+- Only renamed to dest after its checksum matches (`verified.Commit`)
+- Failed attempts and transfers keep staging for the next one; a checksum mismatch
+  discards it
 
 ### Verified Destination (`src/verified/`)
 
@@ -223,14 +244,18 @@ case the quick check can't catch).
 Tested:
 
 - `src/config/` — comprehensive (config parsing, merging, env expansion)
-- `src/segment/` — state and download tests (`state_test.go`, `download_test.go`)
+- `src/transfer/` — `transfer.Run` only (`transfer_test.go`): segmented vs single
+  stream, single-stream and segmented resume, segmented leftover discarded by single
+  stream, retry after a mid-body failure, a mismatch ending the transfer, ctx cancel
+  during backoff
+- `src/transfer/internal/segment/` — state and download tests (`state_test.go`, `download_test.go`)
 - `src/output/` — bar/debug reporter behaviour, stats formatting
 - `src/redact/` — credential and URL masking
 - `src/backoff/` — delay growth, cap and cancellable wait
 - `src/main.go` — debug mode resolution and argument parsing (`main_test.go`)
 - `src/generate.go` — full table-driven tests
-- `src/downloader.go` — shared transfer pipeline (`downloader_test.go`): segmented vs
-  single stream, `.partial` resume, retry after a mid-body failure, checksum mismatch
+- `src/downloader.go` — `Download` end to end (`downloader_test.go`): fresh download,
+  verified skip, stale dest replaced, checksum mismatch
 - `src/verified/` — `Check`/`Commit`: sidecar trust, stale size/mtime, `fullVerify`,
   mismatch, unwritable or symlinked sidecar, cancellation (`verified_test.go`)
 - `src/storage/http.go` — HTTP/1.1 enforcement and range requests (`http_test.go`)

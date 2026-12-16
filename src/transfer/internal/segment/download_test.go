@@ -110,7 +110,7 @@ func TestSegmentedDownload(t *testing.T) {
 
 	// State file should still exist — cleanup is the caller's responsibility
 	// (after checksum verification and file rename).
-	statePath := StatePath(partialPath)
+	statePath := stateFilePath(partialPath)
 
 	_, err = os.Stat(statePath)
 	if os.IsNotExist(err) {
@@ -152,7 +152,7 @@ func TestSegmentedDownloadResume(t *testing.T) {
 	f.Close()
 
 	// Save state.
-	statePath := StatePath(partialPath)
+	statePath := stateFilePath(partialPath)
 
 	err = SaveState(statePath, state)
 	if err != nil {
@@ -330,7 +330,7 @@ func TestSegmentedDownloadExhaustsRetries(t *testing.T) {
 	}
 
 	// State file must still exist so the segments can be retried.
-	statePath := StatePath(partialPath)
+	statePath := stateFilePath(partialPath)
 
 	_, statErr := os.Stat(statePath)
 	if os.IsNotExist(statErr) {
@@ -549,7 +549,7 @@ func TestSegmentedDownloadShortReadOneSegment(t *testing.T) {
 	}
 
 	// All segments must be marked Done in the preserved state file.
-	statePath := StatePath(partialPath)
+	statePath := stateFilePath(partialPath)
 
 	state, loadErr := LoadState(statePath)
 	if loadErr != nil {
@@ -683,7 +683,7 @@ func prepareResumeFixture(t *testing.T, partialPath string, content []byte, pref
 		t.Fatal(err)
 	}
 
-	err = SaveState(StatePath(partialPath), state)
+	err = SaveState(stateFilePath(partialPath), state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -733,7 +733,7 @@ func TestSegmentedDownloadResumePartialSegment(t *testing.T) {
 		t.Errorf("range starts = %v, want a single request at 600", starts)
 	}
 
-	assertAllSegmentsDone(t, StatePath(partialPath))
+	assertAllSegmentsDone(t, stateFilePath(partialPath))
 }
 
 func TestSegmentedDownloadFullyWrittenSegmentSkipsRequest(t *testing.T) {
@@ -779,7 +779,7 @@ func TestSegmentedDownloadFullyWrittenSegmentSkipsRequest(t *testing.T) {
 		}
 	}
 
-	assertAllSegmentsDone(t, StatePath(partialPath))
+	assertAllSegmentsDone(t, stateFilePath(partialPath))
 }
 
 // newHalfThenAbortServer returns a test server that sends the first half of
@@ -849,7 +849,7 @@ func TestSegmentedDownloadFailurePersistsWritten(t *testing.T) {
 	reporter.Wait()
 
 	// Partial per-segment progress must survive the failed run.
-	state, err := LoadState(StatePath(partialPath))
+	state, err := LoadState(stateFilePath(partialPath))
 	if err != nil {
 		t.Fatalf("loading state after failed download: %v", err)
 	}
