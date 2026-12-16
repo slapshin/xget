@@ -4,7 +4,7 @@ Date: 2026-12-16
 
 ## Status
 
-Accepted. Points 1 and 2 are implemented in #12. Point 3 is implemented in #13.
+Accepted. Points 1 and 2 are implemented in #12, point 3 in #13.
 
 ## Context
 

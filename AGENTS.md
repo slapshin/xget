@@ -107,9 +107,15 @@ Each fetch:
 
 1. `verified.Check` — skip when dest already holds the content (trusts the `.xget`
    sidecar when size and mtime are unchanged)
-2. `transfer.Run` from the cache (if enabled and the hash is present)
-3. otherwise `transfer.Run` from the origin
-4. upload to the cache after an origin transfer
+2. `fetch` runs `transfer.Run` over `candidates()` in order — the cache (if enabled and
+   `Has` the hash), then the origin — stopping at the first success or on ctx cancel.
+   Any other failure, including a cache checksum mismatch, moves to the next candidate;
+   the origin's failure fails the fetch.
+3. after an origin transfer, upload to the cache: `Put`, or `Replace` when the cache
+   transfer ended in a checksum mismatch, to repair the corrupt object (`docs/adr/0001`)
+
+`candidate` (private) pairs a `transfer.Request` with `fromCache`, so `transfer` never
+knows about the cache.
 
 `transferOptions` maps `config.Settings` onto `transfer.Options`; `downloader.go` never
 touches `.partial`, `.segments` or the `segment` package.
@@ -194,14 +200,15 @@ every later fetch. A freshly committed file has a matching sidecar, so this is a
 not a re-hash.
 
 The cache does **not** implement its own transfer loop. `Cache` only locates the
-object; `tryGetFromCache` (`src/downloader.go`) then runs it through the same
+object; the fetch (`src/downloader.go`) then runs it through the same
 `transfer.Run` as an origin download, so cache hits get segmented parallel
 ranges, `.partial`/`.segments` resume and the configured retries. Cache transfers
 are labelled with `cacheLabelPrefix` (`[cache] `) in progress and debug output.
 
 Because the cache key is the content hash, a cache transfer and an origin download
-of the same entry produce identical bytes — so a failed cache attempt can leave its
-`.partial`/`.segments` files in place and the origin fallback resumes from them.
+of the same entry produce identical bytes — so a failed cache transfer leaves its
+staging in place and the origin resumes from it. After a cache checksum mismatch the
+staging is gone and the origin starts from 0.
 
 ### Config System (`src/config/`)
 
@@ -272,6 +279,9 @@ Tested:
 - `src/verified/` — `Check`/`Commit`: sidecar trust, stale size/mtime, `fullVerify`,
   mismatch, unwritable or symlinked sidecar, cancellation (`verified_test.go`)
 - `src/storage/http.go` — HTTP/1.1 enforcement and range requests (`http_test.go`)
+- fetch (`src/downloader.go`) — through `Download` with an httptest origin and the fake
+  cache (`fetch_test.go`): cache hit, miss and upload, origin resuming a failed cache
+  transfer's staging, corrupt cache object replaced, origin mismatch, cancel
 - `src/cache.go` — `Has`/`Put`/`Replace`/`NewSource` against the fake store, refusal to
   upload unverified bytes, one S3 client per store and retry of a failed build (`cache_test.go`)
 

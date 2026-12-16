@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -105,27 +106,52 @@ func (downloader *Downloader) downloadFile(ctx context.Context, file config.File
 		return nil
 	}
 
-	// Try to get from cache first.
-	cached := downloader.tryGetFromCache(ctx, file)
-	if cached {
-		downloader.reporter.Debugf("source for %s: cache", file.Dest)
-
-		return nil
-	}
-
-	// Download from source with retry.
-	err = downloader.downloadFromSource(ctx, file)
-	if err != nil {
-		return err
-	}
-
-	downloader.uploadToCache(ctx, file)
-
-	return nil
+	return downloader.fetch(ctx, file)
 }
 
-func (downloader *Downloader) downloadFromSource(ctx context.Context, file config.FileEntry) error {
-	req := transfer.Request{
+// candidate is one source a fetch may transfer from. transfer.Request stays
+// unaware of the cache; only the fetch needs to know.
+type candidate struct {
+	request   transfer.Request
+	fromCache bool
+}
+
+// fetch tries the candidate sources in order until one transfer succeeds.
+// Every candidate delivers identical bytes, so each resumes from whatever
+// staging the previous one left (a checksum mismatch has discarded it).
+func (downloader *Downloader) fetch(ctx context.Context, file config.FileEntry) error {
+	var (
+		lastErr       error
+		cacheMismatch bool
+	)
+
+	for _, next := range downloader.candidates(ctx, file) {
+		err := transfer.Run(ctx, next.request, downloader.transferOptions(), downloader.reporter)
+		if err == nil {
+			downloader.finishFetch(ctx, file, next, cacheMismatch)
+
+			return nil
+		}
+
+		lastErr = err
+
+		if ctx.Err() != nil {
+			return err
+		}
+
+		if next.fromCache {
+			cacheMismatch = errors.Is(err, verified.ErrChecksumMismatch)
+			downloader.reportCacheFailure(file, err)
+		}
+	}
+
+	return lastErr
+}
+
+// candidates returns the transfers to try for file: the cache first when it is
+// enabled and holds the hash, then the origin.
+func (downloader *Downloader) candidates(ctx context.Context, file config.FileEntry) []candidate {
+	origin := candidate{request: transfer.Request{
 		Dest:   file.Dest,
 		SHA256: file.SHA256,
 		Label:  file.Dest,
@@ -133,15 +159,31 @@ func (downloader *Downloader) downloadFromSource(ctx context.Context, file confi
 		NewSource: func(_ context.Context) (storage.Source, error) {
 			return storage.NewSource(file.URL, downloader.cfg.Aliases, downloader.cfg.Settings.Timeout)
 		},
+	}}
+
+	if !downloader.cacheHas(ctx, file) {
+		return []candidate{origin}
 	}
 
-	return transfer.Run(ctx, req, downloader.transferOptions(), downloader.reporter)
+	cached := candidate{
+		fromCache: true,
+		request: transfer.Request{
+			Dest:   file.Dest,
+			SHA256: file.SHA256,
+			Label:  cacheLabelPrefix + file.Dest,
+			Origin: "cache",
+			NewSource: func(sourceCtx context.Context) (storage.Source, error) {
+				return downloader.cache.NewSource(sourceCtx, file.SHA256)
+			},
+		},
+	}
+
+	return []candidate{cached, origin}
 }
 
-// tryGetFromCache downloads the file from the cache when the content hash is
-// present there. It uses the same segmented, resumable and retrying transfer
-// path as an origin download.
-func (downloader *Downloader) tryGetFromCache(ctx context.Context, file config.FileEntry) bool {
+// cacheHas reports whether the cache is enabled and holds file's hash. A
+// failed check is reported and treated as a miss.
+func (downloader *Downloader) cacheHas(ctx context.Context, file config.FileEntry) bool {
 	if downloader.cache == nil {
 		return false
 	}
@@ -161,37 +203,51 @@ func (downloader *Downloader) tryGetFromCache(ctx context.Context, file config.F
 
 	downloader.reporter.Debugf("cache hit for %s (sha256 %s)", file.Dest, file.SHA256)
 
-	req := transfer.Request{
-		Dest:   file.Dest,
-		SHA256: file.SHA256,
-		Label:  cacheLabelPrefix + file.Dest,
-		Origin: "cache",
-		NewSource: func(sourceCtx context.Context) (storage.Source, error) {
-			return downloader.cache.NewSource(sourceCtx, file.SHA256)
-		},
-	}
-
-	// A failed cache transfer falls back to the origin, which resumes from
-	// whatever staging the cache transfer left: the cache key is the content
-	// hash, so both sources deliver identical bytes.
-	err = transfer.Run(ctx, req, downloader.transferOptions(), downloader.reporter)
-	if err != nil {
-		downloader.reporter.Errorf("cache download for %s: %v", file.Dest, err)
-
-		return false
-	}
-
 	return true
 }
 
-func (downloader *Downloader) uploadToCache(ctx context.Context, file config.FileEntry) {
+// reportCacheFailure reports a failed cache transfer before the fetch falls
+// back to the origin. A checksum mismatch names the content hash, since it
+// means the cache holds a corrupt object.
+func (downloader *Downloader) reportCacheFailure(file config.FileEntry, err error) {
+	if errors.Is(err, verified.ErrChecksumMismatch) {
+		downloader.reporter.Errorf("cache object %s for %s does not match its hash, falling back to origin: %v",
+			file.SHA256, file.Dest, err)
+
+		return
+	}
+
+	downloader.reporter.Errorf("cache download for %s: %v", file.Dest, err)
+}
+
+// finishFetch runs after the winning transfer: a cache hit needs nothing more,
+// an origin transfer is uploaded to the cache, replacing a corrupt object.
+func (downloader *Downloader) finishFetch(
+	ctx context.Context,
+	file config.FileEntry,
+	winner candidate,
+	cacheMismatch bool,
+) {
+	if winner.fromCache {
+		downloader.reporter.Debugf("source for %s: cache", file.Dest)
+
+		return
+	}
+
 	if downloader.cache == nil {
 		return
 	}
 
-	downloader.reporter.Debugf("uploading %s to cache (sha256 %s)", file.Dest, file.SHA256)
+	upload := downloader.cache.Put
+	if cacheMismatch {
+		upload = downloader.cache.Replace
 
-	err := downloader.cache.Put(ctx, file.SHA256, file.Dest)
+		downloader.reporter.Debugf("replacing corrupt cache object for %s (sha256 %s)", file.Dest, file.SHA256)
+	} else {
+		downloader.reporter.Debugf("uploading %s to cache (sha256 %s)", file.Dest, file.SHA256)
+	}
+
+	err := upload(ctx, file.SHA256, file.Dest)
 	if err != nil {
 		downloader.reporter.Errorf("could not cache %s: %v", file.Dest, err)
 	}
